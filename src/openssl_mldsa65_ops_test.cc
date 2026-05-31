@@ -19,6 +19,7 @@
 #include <openssl/objects.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -108,9 +109,117 @@ void GenerateTestCertificate(uint8_t* certificate, size_t certificate_size,
                                     actual_size));
 }
 
+struct TestState {
+  uint8_t cdi_attest[DICE_CDI_SIZE];
+  uint8_t cdi_seal[DICE_CDI_SIZE];
+  uint8_t certificate[8192];
+  size_t certificate_size;
+};
+
+void FillChainInput(size_t layer, DiceInputValues* input_values) {
+  *input_values = DefaultInputValues();
+  for (size_t i = 0; i < DICE_HASH_SIZE; ++i) {
+    input_values->code_hash[i] = static_cast<uint8_t>(0x10 + layer + i);
+    input_values->authority_hash[i] = static_cast<uint8_t>(0x80 + layer + i);
+    input_values->config_value[i] = static_cast<uint8_t>(0x40 + layer + i);
+  }
+}
+
+void GenerateCertificateChain(TestState* states, size_t num_layers) {
+  DiceInputValues input_values = {};
+  for (size_t i = 0; i < num_layers; ++i) {
+    FillChainInput(i, &input_values);
+    ASSERT_EQ(kDiceResultOk,
+              DiceMainFlow(/*context=*/nullptr, states[i].cdi_attest,
+                           states[i].cdi_seal, &input_values,
+                           sizeof(states[i + 1].certificate),
+                           states[i + 1].certificate,
+                           &states[i + 1].certificate_size,
+                           states[i + 1].cdi_attest, states[i + 1].cdi_seal));
+    ASSERT_GT(states[i + 1].certificate_size, static_cast<size_t>(0));
+  }
+}
+
+void GenerateSelfSignedRootFromCdi(
+    const uint8_t cdi_attest[DICE_CDI_SIZE], uint8_t* certificate,
+    size_t certificate_buffer_size, size_t* certificate_size) {
+  uint8_t root_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk, DiceDeriveCdiPrivateKeySeed(/*context=*/nullptr,
+                                                       cdi_attest, root_seed));
+  DiceInputValues input_values = DefaultInputValues();
+  ASSERT_EQ(kDiceResultOk,
+            DiceGenerateCertificate(/*context=*/nullptr, root_seed, root_seed,
+                                    &input_values, certificate_buffer_size,
+                                    certificate, certificate_size));
+}
+
 X509* ParseCertificate(const uint8_t* certificate, size_t certificate_size) {
   const uint8_t* in = certificate;
   return d2i_X509(nullptr, &in, certificate_size);
+}
+
+bool VerifyCertificateChainWithOpenSsl(X509* trust_anchor, X509* leaf,
+                                       STACK_OF(X509)* untrusted_certs,
+                                       bool is_partial_chain) {
+  X509_STORE* store = X509_STORE_new();
+  X509_STORE_CTX* store_ctx = X509_STORE_CTX_new();
+  X509_VERIFY_PARAM* param = X509_VERIFY_PARAM_new();
+  if (store == nullptr || store_ctx == nullptr || param == nullptr) {
+    X509_VERIFY_PARAM_free(param);
+    X509_STORE_CTX_free(store_ctx);
+    X509_STORE_free(store);
+    return false;
+  }
+
+  bool ok = false;
+  if (X509_STORE_add_cert(store, trust_anchor) != 1) {
+    goto out;
+  }
+  if (X509_STORE_CTX_init(store_ctx, store, leaf, untrusted_certs) != 1) {
+    goto out;
+  }
+  X509_VERIFY_PARAM_set_time(param, 1577923199 /* 2020-01-01T23:59:59Z */);
+  X509_VERIFY_PARAM_set_depth(param, 10);
+  X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_IGNORE_CRITICAL);
+  if (is_partial_chain) {
+    X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN);
+  }
+  X509_STORE_CTX_set0_param(store_ctx, param);
+  param = nullptr;
+  ok = X509_verify_cert(store_ctx) == 1;
+
+out:
+  X509_VERIFY_PARAM_free(param);
+  X509_STORE_CTX_free(store_ctx);
+  X509_STORE_free(store);
+  return ok;
+}
+
+void ExpectOpenSslVerifiesDiceChain(const TestState* states, size_t first_state,
+                                    size_t num_states, bool is_partial_chain) {
+  ASSERT_GE(num_states, static_cast<size_t>(2));
+  X509* trust_anchor = ParseCertificate(states[first_state].certificate,
+                                        states[first_state].certificate_size);
+  ASSERT_NE(nullptr, trust_anchor);
+  X509* leaf = ParseCertificate(
+      states[first_state + num_states - 1].certificate,
+      states[first_state + num_states - 1].certificate_size);
+  ASSERT_NE(nullptr, leaf);
+  STACK_OF(X509)* untrusted_certs = sk_X509_new_null();
+  ASSERT_NE(nullptr, untrusted_certs);
+
+  for (size_t i = first_state + 1; i < first_state + num_states - 1; ++i) {
+    X509* cert = ParseCertificate(states[i].certificate, states[i].certificate_size);
+    ASSERT_NE(nullptr, cert);
+    ASSERT_GT(sk_X509_push(untrusted_certs, cert), 0);
+  }
+
+  EXPECT_TRUE(VerifyCertificateChainWithOpenSsl(
+      trust_anchor, leaf, untrusted_certs, is_partial_chain));
+
+  sk_X509_pop_free(untrusted_certs, X509_free);
+  X509_free(leaf);
+  X509_free(trust_anchor);
 }
 
 void ExpectMldsa65Algorithm(const ASN1_OBJECT* object) {
@@ -673,9 +782,41 @@ TEST(DiceOpsTest, CertificateParsesAsX509) {
   size_t certificate_size = 0;
   GenerateTestCertificate(certificate, sizeof(certificate), &certificate_size);
 
-  X509* x509 = ParseCertificate(certificate, certificate_size);
+  const uint8_t* in = certificate;
+  X509* x509 = d2i_X509(nullptr, &in, certificate_size);
   ASSERT_NE(nullptr, x509);
+  EXPECT_EQ(certificate + certificate_size, in);
+  EXPECT_EQ(2, X509_get_version(x509));
+  EXPECT_NE(0, X509_NAME_cmp(X509_get_subject_name(x509),
+                             X509_get_issuer_name(x509)));
   X509_free(x509);
+}
+
+TEST(DiceOpsTest, PartialCertChain) {
+  constexpr size_t kNumLayers = 7;
+  TestState states[kNumLayers + 1] = {};
+  GenerateCertificateChain(states, kNumLayers);
+
+  // Use the first CDI certificate as a trusted non-self-signed anchor and let
+  // OpenSSL build to it using X509_V_FLAG_PARTIAL_CHAIN.
+  ExpectOpenSslVerifiesDiceChain(states, /*first_state=*/1,
+                                 /*num_states=*/kNumLayers,
+                                 /*is_partial_chain=*/true);
+}
+
+TEST(DiceOpsTest, FullCertChain) {
+  constexpr size_t kNumLayers = 7;
+  TestState states[kNumLayers + 1] = {};
+  GenerateCertificateChain(states, kNumLayers);
+  GenerateSelfSignedRootFromCdi(states[0].cdi_attest, states[0].certificate,
+                                sizeof(states[0].certificate),
+                                &states[0].certificate_size);
+
+  // Use a self-signed UDS/root certificate generated from the initial CDI as
+  // the trust anchor and verify the entire generated DICE chain below it.
+  ExpectOpenSslVerifiesDiceChain(states, /*first_state=*/0,
+                                 /*num_states=*/kNumLayers + 1,
+                                 /*is_partial_chain=*/false);
 }
 
 TEST(DiceOpsTest, CertificateUsesMldsa65PublicKey) {
