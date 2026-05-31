@@ -87,6 +87,10 @@ config("boringssl_mldsa65_ops_config") {
   include_dirs = [ "//include/dice/config/boringssl_mldsa_65" ]
 }
 
+config("openssl_mldsa65_ops_config") {
+  include_dirs = [ "//include/dice/config/openssl_mldsa_65" ]
+}
+
 config("boringssl_mldsa87_ops_config") {
   include_dirs = [ "//include/dice/config/boringssl_mldsa_87" ]
 }
@@ -191,6 +195,23 @@ pw_static_library("dice_with_boringssl_mldsa87_ops") {
   deps = [ "//third_party/boringssl:crypto" ]
   all_dependent_configs = [
     ":boringssl_mldsa87_ops_config",
+    ":example_profile",
+  ]
+}
+
+pw_static_library("dice_with_openssl_mldsa65_ops") {
+  public = [
+    "include/dice/dice.h",
+    "include/dice/utils.h",
+  ]
+  sources = [
+    "src/clear_memory.c",
+    "src/dice.c",
+    "src/openssl_mldsa65_ops.c",
+    "src/utils.c",
+  ]
+  all_dependent_configs = [
+    ":openssl_mldsa65_ops_config",
     ":example_profile",
   ]
 }
@@ -486,6 +507,18 @@ pw_test("boringssl_mldsa87_ops_test") {
     "//third_party/boringssl:crypto",
     "//third_party/cose-c:cose-c_ed25519",
   ]
+}
+
+pw_test("openssl_mldsa65_ops_test") {
+  sources = [ "src/openssl_mldsa65_ops_test.cc" ]
+  deps = [ ":dice_with_openssl_mldsa65_ops" ]
+}
+
+# Keep the OpenSSL skeleton test explicitly buildable under the host toolchain
+# without adding it to the main tests.run aggregation; the backend intentionally
+# returns kDiceResultPlatformError until the implementation is completed.
+group("openssl_mldsa65_ops_test_host_debug") {
+  deps = [ ":openssl_mldsa65_ops_test(//toolchains:host_debug)" ]
 }
 
 pw_test("boringssl_ed25519_ops_test") {
