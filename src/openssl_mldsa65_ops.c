@@ -19,16 +19,53 @@
 // work lands.
 //
 #include <limits.h>
+#include <openssl/asn1.h>
+#include <openssl/asn1t.h>
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
+#include <openssl/objects.h>
 #include <openssl/params.h>
 #include <openssl/sha.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "dice/dice.h"
 #include "dice/ops.h"
+#include "dice/profile_name.h"
+#include "dice/utils.h"
+
+#define DICE_MAX_EXTENSION_SIZE 2048
+
+typedef struct DiceExtensionAsn1 {
+  ASN1_OCTET_STRING* code_hash;
+  ASN1_OCTET_STRING* code_descriptor;
+  ASN1_OCTET_STRING* config_hash;
+  ASN1_OCTET_STRING* config_descriptor;
+  ASN1_OCTET_STRING* authority_hash;
+  ASN1_OCTET_STRING* authority_descriptor;
+  ASN1_ENUMERATED* mode;
+  ASN1_UTF8STRING* profile_name;
+} DiceExtensionAsn1;
+
+// clang-format off
+ASN1_SEQUENCE(DiceExtensionAsn1) = {
+    ASN1_EXP_OPT(DiceExtensionAsn1, code_hash, ASN1_OCTET_STRING, 0),
+    ASN1_EXP_OPT(DiceExtensionAsn1, code_descriptor, ASN1_OCTET_STRING, 1),
+    ASN1_EXP_OPT(DiceExtensionAsn1, config_hash, ASN1_OCTET_STRING, 2),
+    ASN1_EXP_OPT(DiceExtensionAsn1, config_descriptor, ASN1_OCTET_STRING, 3),
+    ASN1_EXP_OPT(DiceExtensionAsn1, authority_hash, ASN1_OCTET_STRING, 4),
+    ASN1_EXP_OPT(DiceExtensionAsn1, authority_descriptor, ASN1_OCTET_STRING, 5),
+    ASN1_EXP_OPT(DiceExtensionAsn1, mode, ASN1_ENUMERATED, 6),
+    ASN1_EXP_OPT(DiceExtensionAsn1, profile_name, ASN1_UTF8STRING, 7),
+} ASN1_SEQUENCE_END(DiceExtensionAsn1)
+DECLARE_ASN1_FUNCTIONS(DiceExtensionAsn1)
+IMPLEMENT_ASN1_FUNCTIONS(DiceExtensionAsn1)
+// clang-format on
 
 #if DICE_PUBLIC_KEY_BUFFER_SIZE != 1952
 #error "ML-DSA-65 needs 1952 bytes to store the public key."
@@ -112,6 +149,292 @@ static DiceResult GetIdFromKey(void* context, EVP_PKEY* key,
   return DiceDeriveCdiCertificateId(context, public_key, public_key_size, id);
 }
 
+static DiceResult AddStandardFields(X509* x509,
+                                    const uint8_t subject_id[DICE_ID_SIZE],
+                                    const uint8_t authority_id[DICE_ID_SIZE]) {
+  if (x509 == NULL || subject_id == NULL || authority_id == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  DiceResult result = kDiceResultPlatformError;
+  ASN1_INTEGER* serial = NULL;
+  BIGNUM* serial_bn = NULL;
+  X509_NAME* issuer_name = NULL;
+  X509_NAME* subject_name = NULL;
+  ASN1_TIME* not_before = NULL;
+  ASN1_TIME* not_after = NULL;
+
+  serial = ASN1_INTEGER_new();
+  issuer_name = X509_NAME_new();
+  subject_name = X509_NAME_new();
+  not_before = ASN1_TIME_new();
+  not_after = ASN1_TIME_new();
+  if (serial == NULL || issuer_name == NULL || subject_name == NULL ||
+      not_before == NULL || not_after == NULL) {
+    goto out;
+  }
+
+  if (X509_set_version(x509, 2) != 1) {
+    goto out;
+  }
+
+  serial_bn = BN_bin2bn(subject_id, DICE_ID_SIZE, NULL);
+  if (serial_bn == NULL || BN_to_ASN1_INTEGER(serial_bn, serial) == NULL ||
+      X509_set_serialNumber(x509, serial) != 1) {
+    goto out;
+  }
+
+  uint8_t id_hex[2 * DICE_ID_SIZE];
+  DiceHexEncode(authority_id, DICE_ID_SIZE, id_hex, sizeof(id_hex));
+  if (X509_NAME_add_entry_by_NID(issuer_name, NID_serialNumber, MBSTRING_UTF8,
+                                 id_hex, sizeof(id_hex), -1, 0) != 1 ||
+      X509_set_issuer_name(x509, issuer_name) != 1) {
+    goto out;
+  }
+
+  DiceHexEncode(subject_id, DICE_ID_SIZE, id_hex, sizeof(id_hex));
+  if (X509_NAME_add_entry_by_NID(subject_name, NID_serialNumber, MBSTRING_UTF8,
+                                 id_hex, sizeof(id_hex), -1, 0) != 1 ||
+      X509_set_subject_name(x509, subject_name) != 1) {
+    goto out;
+  }
+
+  if (ASN1_TIME_set_string(not_before, "20180322235959Z") != 1 ||
+      X509_set_notBefore(x509, not_before) != 1) {
+    goto out;
+  }
+  if (ASN1_TIME_set_string(not_after, "99991231235959Z") != 1 ||
+      X509_set_notAfter(x509, not_after) != 1) {
+    goto out;
+  }
+
+  result = kDiceResultOk;
+
+out:
+  ASN1_TIME_free(not_after);
+  ASN1_TIME_free(not_before);
+  X509_NAME_free(subject_name);
+  X509_NAME_free(issuer_name);
+  BN_free(serial_bn);
+  ASN1_INTEGER_free(serial);
+  return result;
+}
+
+static DiceResult AddRawExtension(X509* x509, int nid, int critical,
+                                  const uint8_t* der, size_t der_size) {
+  DiceResult result = kDiceResultPlatformError;
+  ASN1_OCTET_STRING* octets = ASN1_OCTET_STRING_new();
+  X509_EXTENSION* extension = NULL;
+  if (octets == NULL ||
+      ASN1_OCTET_STRING_set(octets, der, (int)der_size) != 1) {
+    goto out;
+  }
+  extension = X509_EXTENSION_create_by_NID(NULL, nid, critical, octets);
+  if (extension == NULL || X509_add_ext(x509, extension, -1) != 1) {
+    goto out;
+  }
+  result = kDiceResultOk;
+
+out:
+  X509_EXTENSION_free(extension);
+  ASN1_OCTET_STRING_free(octets);
+  return result;
+}
+
+static DiceResult AddStandardExtensions(
+    X509* x509, const uint8_t subject_id[DICE_ID_SIZE],
+    const uint8_t authority_id[DICE_ID_SIZE]) {
+  if (x509 == NULL || subject_id == NULL || authority_id == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  uint8_t authority_key_id[2 + 2 + DICE_ID_SIZE] = {
+      0x30, 0x16, 0x80, 0x14,
+  };
+  memcpy(&authority_key_id[4], authority_id, DICE_ID_SIZE);
+  DiceResult result =
+      AddRawExtension(x509, NID_authority_key_identifier, /*critical=*/0,
+                      authority_key_id, sizeof(authority_key_id));
+  if (result != kDiceResultOk) {
+    return result;
+  }
+
+  uint8_t subject_key_id[2 + DICE_ID_SIZE] = {0x04, 0x14};
+  memcpy(&subject_key_id[2], subject_id, DICE_ID_SIZE);
+  result = AddRawExtension(x509, NID_subject_key_identifier, /*critical=*/0,
+                           subject_key_id, sizeof(subject_key_id));
+  if (result != kDiceResultOk) {
+    return result;
+  }
+
+  X509_EXTENSION* key_usage = X509V3_EXT_conf_nid(
+      NULL, NULL, NID_key_usage, "critical,keyCertSign");
+  if (key_usage == NULL || X509_add_ext(x509, key_usage, -1) != 1) {
+    X509_EXTENSION_free(key_usage);
+    return kDiceResultPlatformError;
+  }
+  X509_EXTENSION_free(key_usage);
+
+  X509_EXTENSION* basic_constraints = X509V3_EXT_conf_nid(
+      NULL, NULL, NID_basic_constraints, "critical,CA:TRUE");
+  if (basic_constraints == NULL ||
+      X509_add_ext(x509, basic_constraints, -1) != 1) {
+    X509_EXTENSION_free(basic_constraints);
+    return kDiceResultPlatformError;
+  }
+  X509_EXTENSION_free(basic_constraints);
+
+  return kDiceResultOk;
+}
+
+static DiceResult GetDiceExtensionData(const DiceInputValues* input_values,
+                                       size_t buffer_size, uint8_t* buffer,
+                                       size_t* actual_size) {
+  if (input_values == NULL || actual_size == NULL ||
+      (buffer == NULL && buffer_size != 0)) {
+    return kDiceResultInvalidInput;
+  }
+
+  DiceResult result = kDiceResultPlatformError;
+  DiceExtensionAsn1* asn1 = DiceExtensionAsn1_new();
+  if (asn1 == NULL) {
+    return result;
+  }
+
+  asn1->code_hash = ASN1_OCTET_STRING_new();
+  asn1->config_descriptor = ASN1_OCTET_STRING_new();
+  asn1->authority_hash = ASN1_OCTET_STRING_new();
+  asn1->mode = ASN1_ENUMERATED_new();
+  if (asn1->code_hash == NULL || asn1->config_descriptor == NULL ||
+      asn1->authority_hash == NULL || asn1->mode == NULL) {
+    goto out;
+  }
+
+  if (ASN1_OCTET_STRING_set(asn1->code_hash, input_values->code_hash,
+                            DICE_HASH_SIZE) != 1) {
+    goto out;
+  }
+  if (input_values->code_descriptor_size > 0) {
+    asn1->code_descriptor = ASN1_OCTET_STRING_new();
+    if (asn1->code_descriptor == NULL ||
+        ASN1_OCTET_STRING_set(asn1->code_descriptor,
+                              input_values->code_descriptor,
+                              input_values->code_descriptor_size) != 1) {
+      goto out;
+    }
+  }
+
+  if (input_values->config_type == kDiceConfigTypeDescriptor) {
+    uint8_t hash[DICE_HASH_SIZE];
+    asn1->config_hash = ASN1_OCTET_STRING_new();
+    if (asn1->config_hash == NULL ||
+        SHA512(input_values->config_descriptor,
+               input_values->config_descriptor_size, hash) == NULL ||
+        ASN1_OCTET_STRING_set(asn1->config_hash, hash, DICE_HASH_SIZE) != 1 ||
+        ASN1_OCTET_STRING_set(asn1->config_descriptor,
+                              input_values->config_descriptor,
+                              input_values->config_descriptor_size) != 1) {
+      goto out;
+    }
+  } else if (input_values->config_type == kDiceConfigTypeInline) {
+    if (ASN1_OCTET_STRING_set(asn1->config_descriptor,
+                              input_values->config_value,
+                              DICE_INLINE_CONFIG_SIZE) != 1) {
+      goto out;
+    }
+  } else {
+    result = kDiceResultInvalidInput;
+    goto out;
+  }
+
+  if (ASN1_OCTET_STRING_set(asn1->authority_hash, input_values->authority_hash,
+                            DICE_HASH_SIZE) != 1) {
+    goto out;
+  }
+  if (input_values->authority_descriptor_size > 0) {
+    asn1->authority_descriptor = ASN1_OCTET_STRING_new();
+    if (asn1->authority_descriptor == NULL ||
+        ASN1_OCTET_STRING_set(asn1->authority_descriptor,
+                              input_values->authority_descriptor,
+                              input_values->authority_descriptor_size) != 1) {
+      goto out;
+    }
+  }
+
+  if (ASN1_ENUMERATED_set(asn1->mode, input_values->mode) != 1) {
+    goto out;
+  }
+  if (DICE_PROFILE_NAME) {
+    asn1->profile_name = ASN1_UTF8STRING_new();
+    if (asn1->profile_name == NULL ||
+        ASN1_STRING_set(asn1->profile_name, DICE_PROFILE_NAME,
+                        strlen(DICE_PROFILE_NAME)) != 1) {
+      goto out;
+    }
+  }
+
+  int encoded_size = i2d_DiceExtensionAsn1(asn1, NULL);
+  if (encoded_size < 0) {
+    goto out;
+  }
+  *actual_size = (size_t)encoded_size;
+  if (buffer_size < *actual_size) {
+    result = kDiceResultBufferTooSmall;
+    goto out;
+  }
+  uint8_t* out_pos = buffer;
+  if (i2d_DiceExtensionAsn1(asn1, &out_pos) != encoded_size) {
+    goto out;
+  }
+  result = kDiceResultOk;
+
+out:
+  DiceExtensionAsn1_free(asn1);
+  return result;
+}
+
+static DiceResult AddDiceExtension(const DiceInputValues* input_values,
+                                   X509* x509) {
+  if (input_values == NULL || x509 == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  static const char kDiceExtensionOid[] = "1.3.6.1.4.1.11129.2.1.24";
+  DiceResult result = kDiceResultPlatformError;
+  ASN1_OBJECT* oid = NULL;
+  ASN1_OCTET_STRING* octets = NULL;
+  X509_EXTENSION* extension = NULL;
+
+  uint8_t extension_buffer[DICE_MAX_EXTENSION_SIZE];
+  size_t extension_size = 0;
+  result = GetDiceExtensionData(input_values, sizeof(extension_buffer),
+                                extension_buffer, &extension_size);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+
+  oid = OBJ_txt2obj(kDiceExtensionOid, 1);
+  octets = ASN1_OCTET_STRING_new();
+  if (oid == NULL || octets == NULL ||
+      ASN1_OCTET_STRING_set(octets, extension_buffer,
+                            (int)extension_size) != 1) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  extension = X509_EXTENSION_create_by_OBJ(NULL, oid, /*crit=*/1, octets);
+  if (extension == NULL || X509_add_ext(x509, extension, -1) != 1) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  result = kDiceResultOk;
+
+out:
+  X509_EXTENSION_free(extension);
+  ASN1_OCTET_STRING_free(octets);
+  ASN1_OBJECT_free(oid);
+  return result;
+}
+
 #if defined(DICE_OPENSSL_MLDSA65_TESTING)
 DiceResult DiceOpenSslMldsa65SetupKeyPairForTesting(
     const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key) {
@@ -128,6 +451,29 @@ DiceResult DiceOpenSslMldsa65GetIdFromKeyForTesting(void* context,
                                                     EVP_PKEY* key,
                                                     uint8_t id[DICE_ID_SIZE]) {
   return GetIdFromKey(context, key, id);
+}
+
+DiceResult DiceOpenSslMldsa65GetDiceExtensionDataForTesting(
+    const DiceInputValues* input_values, size_t buffer_size, uint8_t* buffer,
+    size_t* actual_size) {
+  return GetDiceExtensionData(input_values, buffer_size, buffer, actual_size);
+}
+
+DiceResult DiceOpenSslMldsa65AddStandardFieldsForTesting(
+    X509* x509, const uint8_t subject_id[DICE_ID_SIZE],
+    const uint8_t authority_id[DICE_ID_SIZE]) {
+  return AddStandardFields(x509, subject_id, authority_id);
+}
+
+DiceResult DiceOpenSslMldsa65AddStandardExtensionsForTesting(
+    X509* x509, const uint8_t subject_id[DICE_ID_SIZE],
+    const uint8_t authority_id[DICE_ID_SIZE]) {
+  return AddStandardExtensions(x509, subject_id, authority_id);
+}
+
+DiceResult DiceOpenSslMldsa65AddDiceExtensionForTesting(
+    const DiceInputValues* input_values, X509* x509) {
+  return AddDiceExtension(input_values, x509);
 }
 #endif
 

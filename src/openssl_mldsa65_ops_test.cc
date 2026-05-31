@@ -12,8 +12,13 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+#include <openssl/asn1.h>
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/objects.h>
+#include <openssl/sha.h>
+#include <openssl/x509.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -29,6 +34,17 @@ extern "C" DiceResult DiceOpenSslMldsa65GetRawPublicKeyForTesting(
     size_t* public_key_size);
 extern "C" DiceResult DiceOpenSslMldsa65GetIdFromKeyForTesting(
     void* context, EVP_PKEY* key, uint8_t id[DICE_ID_SIZE]);
+extern "C" DiceResult DiceOpenSslMldsa65GetDiceExtensionDataForTesting(
+    const DiceInputValues* input_values, size_t buffer_size, uint8_t* buffer,
+    size_t* actual_size);
+extern "C" DiceResult DiceOpenSslMldsa65AddStandardFieldsForTesting(
+    X509* x509, const uint8_t subject_id[DICE_ID_SIZE],
+    const uint8_t authority_id[DICE_ID_SIZE]);
+extern "C" DiceResult DiceOpenSslMldsa65AddStandardExtensionsForTesting(
+    X509* x509, const uint8_t subject_id[DICE_ID_SIZE],
+    const uint8_t authority_id[DICE_ID_SIZE]);
+extern "C" DiceResult DiceOpenSslMldsa65AddDiceExtensionForTesting(
+    const DiceInputValues* input_values, X509* x509);
 
 namespace {
 
@@ -69,6 +85,69 @@ DiceInputValues DefaultInputValues() {
 void ExpectBytesEqual(const uint8_t* expected, const uint8_t* actual,
                       size_t size) {
   EXPECT_EQ(0, memcmp(expected, actual, size));
+}
+
+struct Asn1Reader {
+  const uint8_t* pos;
+  const uint8_t* end;
+};
+
+bool ReadTagAndLength(Asn1Reader* reader, uint8_t* tag, Asn1Reader* value) {
+  if (reader->pos >= reader->end) {
+    return false;
+  }
+  *tag = *reader->pos++;
+  if (reader->pos >= reader->end) {
+    return false;
+  }
+  size_t length = *reader->pos++;
+  if ((length & 0x80) != 0) {
+    const size_t length_bytes = length & 0x7f;
+    if (length_bytes == 0 || length_bytes > sizeof(size_t) ||
+        static_cast<size_t>(reader->end - reader->pos) < length_bytes) {
+      return false;
+    }
+    length = 0;
+    for (size_t i = 0; i < length_bytes; ++i) {
+      length = (length << 8) | *reader->pos++;
+    }
+  }
+  if (static_cast<size_t>(reader->end - reader->pos) < length) {
+    return false;
+  }
+  value->pos = reader->pos;
+  value->end = reader->pos + length;
+  reader->pos += length;
+  return true;
+}
+
+void ExpectAsn1OctetStringEquals(Asn1Reader field, const uint8_t* expected,
+                                 size_t expected_size) {
+  uint8_t tag = 0;
+  Asn1Reader value = {};
+  ASSERT_TRUE(ReadTagAndLength(&field, &tag, &value));
+  ASSERT_EQ(0x04, tag);
+  ASSERT_EQ(expected_size, static_cast<size_t>(value.end - value.pos));
+  ExpectBytesEqual(expected, value.pos, expected_size);
+  EXPECT_EQ(field.pos, field.end);
+}
+
+void ExpectAsn1EnumeratedEquals(Asn1Reader field, int expected) {
+  uint8_t tag = 0;
+  Asn1Reader value = {};
+  ASSERT_TRUE(ReadTagAndLength(&field, &tag, &value));
+  ASSERT_EQ(0x0a, tag);
+  ASSERT_EQ(static_cast<size_t>(1), static_cast<size_t>(value.end - value.pos));
+  EXPECT_EQ(expected, value.pos[0]);
+  EXPECT_EQ(field.pos, field.end);
+}
+
+void GetIds(uint8_t subject_id[DICE_ID_SIZE],
+            uint8_t authority_id[DICE_ID_SIZE]) {
+  for (size_t i = 0; i < DICE_ID_SIZE; ++i) {
+    subject_id[i] = static_cast<uint8_t>(0x10 + i);
+    authority_id[i] = static_cast<uint8_t>(0xa0 + i);
+  }
 }
 
 void ExpectKeyFromSeed(const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE],
@@ -327,6 +406,213 @@ TEST(DiceOpsTest, GetIdFromKeyDerivesFromFullRawPublicKey) {
             memcmp(id_from_stripped_prefix, id_from_key, sizeof(id_from_key)));
 
   EVP_PKEY_free(key);
+}
+
+TEST(DiceOpsTest, X509StandardFieldsUseDiceProfileMetadata) {
+  uint8_t subject_id[DICE_ID_SIZE] = {};
+  uint8_t authority_id[DICE_ID_SIZE] = {};
+  GetIds(subject_id, authority_id);
+
+  X509* x509 = X509_new();
+  ASSERT_NE(nullptr, x509);
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65AddStandardFieldsForTesting(
+                               x509, subject_id, authority_id));
+
+  EXPECT_EQ(2, X509_get_version(x509));
+
+  BIGNUM* serial_bn = ASN1_INTEGER_to_BN(X509_get0_serialNumber(x509), nullptr);
+  ASSERT_NE(nullptr, serial_bn);
+  uint8_t serial[DICE_ID_SIZE] = {};
+  ASSERT_EQ(DICE_ID_SIZE, BN_bn2binpad(serial_bn, serial, sizeof(serial)));
+  ExpectBytesEqual(subject_id, serial, sizeof(serial));
+  BN_free(serial_bn);
+
+  char issuer[2 * DICE_ID_SIZE + 1] = {};
+  char subject[2 * DICE_ID_SIZE + 1] = {};
+  ASSERT_EQ(2 * DICE_ID_SIZE,
+            X509_NAME_get_text_by_NID(X509_get_issuer_name(x509),
+                                      NID_serialNumber, issuer,
+                                      sizeof(issuer)));
+  ASSERT_EQ(2 * DICE_ID_SIZE,
+            X509_NAME_get_text_by_NID(X509_get_subject_name(x509),
+                                      NID_serialNumber, subject,
+                                      sizeof(subject)));
+  EXPECT_EQ(0, strcmp("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3",
+                      issuer));
+  EXPECT_EQ(0, strcmp("101112131415161718191a1b1c1d1e1f20212223",
+                      subject));
+
+  const ASN1_TIME* not_before = X509_get0_notBefore(x509);
+  const ASN1_TIME* not_after = X509_get0_notAfter(x509);
+  ASSERT_EQ(V_ASN1_GENERALIZEDTIME, ASN1_STRING_type(not_before));
+  ASSERT_EQ(V_ASN1_GENERALIZEDTIME, ASN1_STRING_type(not_after));
+  EXPECT_EQ(0, memcmp("20180322235959Z", ASN1_STRING_get0_data(not_before),
+                      ASN1_STRING_length(not_before)));
+  EXPECT_EQ(0, memcmp("99991231235959Z", ASN1_STRING_get0_data(not_after),
+                      ASN1_STRING_length(not_after)));
+
+  X509_free(x509);
+}
+
+TEST(DiceOpsTest, X509StandardExtensionsUseDiceKeyIdsAndCaUsage) {
+  uint8_t subject_id[DICE_ID_SIZE] = {};
+  uint8_t authority_id[DICE_ID_SIZE] = {};
+  GetIds(subject_id, authority_id);
+
+  X509* x509 = X509_new();
+  ASSERT_NE(nullptr, x509);
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65AddStandardExtensionsForTesting(
+                               x509, subject_id, authority_id));
+
+  int ext_index = X509_get_ext_by_NID(x509, NID_authority_key_identifier, -1);
+  ASSERT_NE(-1, ext_index);
+  X509_EXTENSION* ext = X509_get_ext(x509, ext_index);
+  EXPECT_EQ(0, X509_EXTENSION_get_critical(ext));
+  const ASN1_OCTET_STRING* data = X509_EXTENSION_get_data(ext);
+  const uint8_t expected_authority[] = {0x30, 0x16, 0x80, 0x14,
+                                        0xa0, 0xa1, 0xa2, 0xa3,
+                                        0xa4, 0xa5, 0xa6, 0xa7,
+                                        0xa8, 0xa9, 0xaa, 0xab,
+                                        0xac, 0xad, 0xae, 0xaf,
+                                        0xb0, 0xb1, 0xb2, 0xb3};
+  ASSERT_EQ(sizeof(expected_authority),
+            static_cast<size_t>(ASN1_STRING_length(data)));
+  ExpectBytesEqual(expected_authority, ASN1_STRING_get0_data(data),
+                   sizeof(expected_authority));
+
+  ext_index = X509_get_ext_by_NID(x509, NID_subject_key_identifier, -1);
+  ASSERT_NE(-1, ext_index);
+  ext = X509_get_ext(x509, ext_index);
+  EXPECT_EQ(0, X509_EXTENSION_get_critical(ext));
+  data = X509_EXTENSION_get_data(ext);
+  ASSERT_EQ(static_cast<size_t>(2 + DICE_ID_SIZE),
+            static_cast<size_t>(ASN1_STRING_length(data)));
+  EXPECT_EQ(0x04, ASN1_STRING_get0_data(data)[0]);
+  EXPECT_EQ(0x14, ASN1_STRING_get0_data(data)[1]);
+  ExpectBytesEqual(subject_id, ASN1_STRING_get0_data(data) + 2, DICE_ID_SIZE);
+
+  ext_index = X509_get_ext_by_NID(x509, NID_key_usage, -1);
+  ASSERT_NE(-1, ext_index);
+  ext = X509_get_ext(x509, ext_index);
+  EXPECT_EQ(1, X509_EXTENSION_get_critical(ext));
+  data = X509_EXTENSION_get_data(ext);
+  const uint8_t expected_key_usage[] = {0x03, 0x02, 0x02, 0x04};
+  ASSERT_EQ(sizeof(expected_key_usage),
+            static_cast<size_t>(ASN1_STRING_length(data)));
+  ExpectBytesEqual(expected_key_usage, ASN1_STRING_get0_data(data),
+                   sizeof(expected_key_usage));
+
+  ext_index = X509_get_ext_by_NID(x509, NID_basic_constraints, -1);
+  ASSERT_NE(-1, ext_index);
+  ext = X509_get_ext(x509, ext_index);
+  EXPECT_EQ(1, X509_EXTENSION_get_critical(ext));
+  data = X509_EXTENSION_get_data(ext);
+  const uint8_t expected_basic_constraints[] = {0x30, 0x03, 0x01, 0x01, 0xff};
+  ASSERT_EQ(sizeof(expected_basic_constraints),
+            static_cast<size_t>(ASN1_STRING_length(data)));
+  ExpectBytesEqual(expected_basic_constraints, ASN1_STRING_get0_data(data),
+                   sizeof(expected_basic_constraints));
+
+  X509_free(x509);
+}
+
+TEST(DiceOpsTest, DiceExtensionDataEncodesInputsInProfileOrder) {
+  DiceInputValues input_values = DefaultInputValues();
+  for (size_t i = 0; i < DICE_HASH_SIZE; ++i) {
+    input_values.code_hash[i] = static_cast<uint8_t>(i);
+    input_values.authority_hash[i] = static_cast<uint8_t>(0x80 + i);
+    input_values.config_value[i] = static_cast<uint8_t>(0x40 + i);
+  }
+  input_values.mode = kDiceModeDebug;
+
+  uint8_t extension[512] = {};
+  size_t extension_size = 0;
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetDiceExtensionDataForTesting(
+                               &input_values, sizeof(extension), extension,
+                               &extension_size));
+
+  Asn1Reader reader = {extension, extension + extension_size};
+  uint8_t tag = 0;
+  Asn1Reader sequence = {};
+  ASSERT_TRUE(ReadTagAndLength(&reader, &tag, &sequence));
+  ASSERT_EQ(0x30, tag);
+  EXPECT_EQ(reader.pos, reader.end);
+
+  Asn1Reader field = {};
+  ASSERT_TRUE(ReadTagAndLength(&sequence, &tag, &field));
+  ASSERT_EQ(0xa0, tag);
+  ExpectAsn1OctetStringEquals(field, input_values.code_hash, DICE_HASH_SIZE);
+
+  ASSERT_TRUE(ReadTagAndLength(&sequence, &tag, &field));
+  ASSERT_EQ(0xa3, tag);
+  ExpectAsn1OctetStringEquals(field, input_values.config_value,
+                              DICE_INLINE_CONFIG_SIZE);
+
+  ASSERT_TRUE(ReadTagAndLength(&sequence, &tag, &field));
+  ASSERT_EQ(0xa4, tag);
+  ExpectAsn1OctetStringEquals(field, input_values.authority_hash,
+                              DICE_HASH_SIZE);
+
+  ASSERT_TRUE(ReadTagAndLength(&sequence, &tag, &field));
+  ASSERT_EQ(0xa6, tag);
+  ExpectAsn1EnumeratedEquals(field, kDiceModeDebug);
+
+  ASSERT_TRUE(ReadTagAndLength(&sequence, &tag, &field));
+  ASSERT_EQ(0xa7, tag);
+  ASSERT_TRUE(ReadTagAndLength(&field, &tag, &reader));
+  ASSERT_EQ(0x0c, tag);
+  EXPECT_EQ(0, memcmp("opendice.example", reader.pos,
+                      static_cast<size_t>(reader.end - reader.pos)));
+  EXPECT_EQ(sequence.pos, sequence.end);
+}
+
+TEST(DiceOpsTest, DiceExtensionOnX509UsesDiceOidAndCriticalFlag) {
+  DiceInputValues input_values = DefaultInputValues();
+  X509* x509 = X509_new();
+  ASSERT_NE(nullptr, x509);
+  ASSERT_EQ(kDiceResultOk,
+            DiceOpenSslMldsa65AddDiceExtensionForTesting(&input_values, x509));
+
+  ASN1_OBJECT* oid = OBJ_txt2obj("1.3.6.1.4.1.11129.2.1.24", 1);
+  ASSERT_NE(nullptr, oid);
+  int ext_index = X509_get_ext_by_OBJ(x509, oid, -1);
+  ASN1_OBJECT_free(oid);
+  ASSERT_NE(-1, ext_index);
+  X509_EXTENSION* ext = X509_get_ext(x509, ext_index);
+  EXPECT_EQ(1, X509_EXTENSION_get_critical(ext));
+
+  uint8_t expected_extension[512] = {};
+  size_t expected_extension_size = 0;
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetDiceExtensionDataForTesting(
+                               &input_values, sizeof(expected_extension),
+                               expected_extension, &expected_extension_size));
+  const ASN1_OCTET_STRING* data = X509_EXTENSION_get_data(ext);
+  ASSERT_EQ(expected_extension_size,
+            static_cast<size_t>(ASN1_STRING_length(data)));
+  ExpectBytesEqual(expected_extension, ASN1_STRING_get0_data(data),
+                   expected_extension_size);
+
+  X509_free(x509);
+}
+
+TEST(DiceOpsTest, DiceExtensionRejectsInvalidConfigType) {
+  DiceInputValues input_values = DefaultInputValues();
+  input_values.config_type = static_cast<DiceConfigType>(0xff);
+  uint8_t extension[512] = {};
+  size_t extension_size = 0;
+  EXPECT_EQ(kDiceResultInvalidInput,
+            DiceOpenSslMldsa65GetDiceExtensionDataForTesting(
+                &input_values, sizeof(extension), extension, &extension_size));
+}
+
+TEST(DiceOpsTest, DiceExtensionReportsBufferTooSmall) {
+  DiceInputValues input_values = DefaultInputValues();
+  uint8_t extension[1] = {};
+  size_t extension_size = 0;
+  EXPECT_EQ(kDiceResultBufferTooSmall,
+            DiceOpenSslMldsa65GetDiceExtensionDataForTesting(
+                &input_values, sizeof(extension), extension, &extension_size));
+  EXPECT_NE(static_cast<size_t>(0), extension_size);
 }
 
 TEST(DiceOpsTest, SkeletonReturnsPlatformError) {
