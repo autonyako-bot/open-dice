@@ -222,6 +222,80 @@ void ExpectOpenSslVerifiesDiceChain(const TestState* states, size_t first_state,
   X509_free(trust_anchor);
 }
 
+void ExpectSameRawPublicKey(EVP_PKEY* first_key, EVP_PKEY* second_key) {
+  uint8_t first_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  uint8_t second_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  size_t first_public_key_size = 0;
+  size_t second_public_key_size = 0;
+  ASSERT_EQ(1, EVP_PKEY_get_octet_string_param(
+                   first_key, OSSL_PKEY_PARAM_PUB_KEY, first_public_key,
+                   sizeof(first_public_key), &first_public_key_size));
+  ASSERT_EQ(1, EVP_PKEY_get_octet_string_param(
+                   second_key, OSSL_PKEY_PARAM_PUB_KEY, second_public_key,
+                   sizeof(second_public_key), &second_public_key_size));
+  ASSERT_EQ(first_public_key_size, second_public_key_size);
+  ExpectBytesEqual(first_public_key, second_public_key, first_public_key_size);
+}
+
+void ExpectCertificatesSemanticallyEquivalent(X509* first, X509* second) {
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+
+  EXPECT_EQ(X509_get_version(first), X509_get_version(second));
+  EXPECT_EQ(0, ASN1_INTEGER_cmp(X509_get0_serialNumber(first),
+                                X509_get0_serialNumber(second)));
+  EXPECT_EQ(0, X509_NAME_cmp(X509_get_issuer_name(first),
+                             X509_get_issuer_name(second)));
+  EXPECT_EQ(0, X509_NAME_cmp(X509_get_subject_name(first),
+                             X509_get_subject_name(second)));
+  EXPECT_EQ(0, ASN1_STRING_cmp(X509_get0_notBefore(first),
+                               X509_get0_notBefore(second)));
+  EXPECT_EQ(0, ASN1_STRING_cmp(X509_get0_notAfter(first),
+                               X509_get0_notAfter(second)));
+
+  EVP_PKEY* first_key = X509_get_pubkey(first);
+  EVP_PKEY* second_key = X509_get_pubkey(second);
+  ASSERT_NE(nullptr, first_key);
+  ASSERT_NE(nullptr, second_key);
+  EXPECT_EQ(1, EVP_PKEY_is_a(first_key, "ML-DSA-65"));
+  EXPECT_EQ(1, EVP_PKEY_is_a(second_key, "ML-DSA-65"));
+  ExpectSameRawPublicKey(first_key, second_key);
+  EVP_PKEY_free(second_key);
+  EVP_PKEY_free(first_key);
+
+  ASSERT_EQ(X509_get_ext_count(first), X509_get_ext_count(second));
+  for (int i = 0; i < X509_get_ext_count(first); ++i) {
+    X509_EXTENSION* first_ext = X509_get_ext(first, i);
+    X509_EXTENSION* second_ext = X509_get_ext(second, i);
+    ASSERT_NE(nullptr, first_ext);
+    ASSERT_NE(nullptr, second_ext);
+    EXPECT_EQ(0, OBJ_cmp(X509_EXTENSION_get_object(first_ext),
+                         X509_EXTENSION_get_object(second_ext)));
+    EXPECT_EQ(X509_EXTENSION_get_critical(first_ext),
+              X509_EXTENSION_get_critical(second_ext));
+    const ASN1_OCTET_STRING* first_data = X509_EXTENSION_get_data(first_ext);
+    const ASN1_OCTET_STRING* second_data = X509_EXTENSION_get_data(second_ext);
+    ASSERT_EQ(ASN1_STRING_length(first_data),
+              ASN1_STRING_length(second_data));
+    ExpectBytesEqual(ASN1_STRING_get0_data(first_data),
+                     ASN1_STRING_get0_data(second_data),
+                     ASN1_STRING_length(first_data));
+  }
+
+  const ASN1_BIT_STRING* first_signature = nullptr;
+  const X509_ALGOR* first_signature_algorithm = nullptr;
+  const ASN1_BIT_STRING* second_signature = nullptr;
+  const X509_ALGOR* second_signature_algorithm = nullptr;
+  X509_get0_signature(&first_signature, &first_signature_algorithm, first);
+  X509_get0_signature(&second_signature, &second_signature_algorithm, second);
+  ASSERT_NE(nullptr, first_signature);
+  ASSERT_NE(nullptr, first_signature_algorithm);
+  ASSERT_NE(nullptr, second_signature);
+  ASSERT_NE(nullptr, second_signature_algorithm);
+  EXPECT_EQ(0, OBJ_cmp(first_signature_algorithm->algorithm,
+                       second_signature_algorithm->algorithm));
+}
+
 void ExpectMldsa65Algorithm(const ASN1_OBJECT* object) {
   char oid[80] = {};
   ASSERT_GT(OBJ_obj2txt(oid, sizeof(oid), object, /*no_name=*/1), 0);
@@ -777,6 +851,42 @@ TEST(DiceOpsTest, DiceMainFlowGeneratesCertificateAndKnownCdis) {
   X509_free(x509);
 }
 
+TEST(DiceOpsTest, DiceMainFlowCdisAreDeterministicForSameInput) {
+  uint8_t first_certificate[8192] = {};
+  uint8_t second_certificate[8192] = {};
+  size_t first_certificate_size = 0;
+  size_t second_certificate_size = 0;
+  uint8_t first_cdi_attest[DICE_CDI_SIZE] = {};
+  uint8_t first_cdi_seal[DICE_CDI_SIZE] = {};
+  uint8_t second_cdi_attest[DICE_CDI_SIZE] = {};
+  uint8_t second_cdi_seal[DICE_CDI_SIZE] = {};
+
+  ASSERT_EQ(kDiceResultOk,
+            RunDiceMainFlow(DefaultInputValues(), sizeof(first_certificate),
+                            first_certificate, &first_certificate_size,
+                            first_cdi_attest, first_cdi_seal));
+  ASSERT_EQ(kDiceResultOk,
+            RunDiceMainFlow(DefaultInputValues(), sizeof(second_certificate),
+                            second_certificate, &second_certificate_size,
+                            second_cdi_attest, second_cdi_seal));
+
+  ExpectBytesEqual(kExpectedOpenSslCdiAttestZeroInput, first_cdi_attest,
+                   DICE_CDI_SIZE);
+  ExpectBytesEqual(kExpectedOpenSslCdiSealZeroInput, first_cdi_seal,
+                   DICE_CDI_SIZE);
+  ExpectBytesEqual(first_cdi_attest, second_cdi_attest, DICE_CDI_SIZE);
+  ExpectBytesEqual(first_cdi_seal, second_cdi_seal, DICE_CDI_SIZE);
+
+  X509* first_x509 = ParseCertificate(first_certificate, first_certificate_size);
+  X509* second_x509 = ParseCertificate(second_certificate,
+                                       second_certificate_size);
+  ASSERT_NE(nullptr, first_x509);
+  ASSERT_NE(nullptr, second_x509);
+  ExpectCertificatesSemanticallyEquivalent(first_x509, second_x509);
+  X509_free(second_x509);
+  X509_free(first_x509);
+}
+
 TEST(DiceOpsTest, CertificateParsesAsX509) {
   uint8_t certificate[8192] = {};
   size_t certificate_size = 0;
@@ -817,6 +927,39 @@ TEST(DiceOpsTest, FullCertChain) {
   ExpectOpenSslVerifiesDiceChain(states, /*first_state=*/0,
                                  /*num_states=*/kNumLayers + 1,
                                  /*is_partial_chain=*/false);
+}
+
+TEST(DiceOpsTest, RepeatedCertificatesAreSemanticallyEquivalentAndVerify) {
+  uint8_t first_certificate[8192] = {};
+  uint8_t second_certificate[8192] = {};
+  size_t first_certificate_size = 0;
+  size_t second_certificate_size = 0;
+  GenerateTestCertificate(first_certificate, sizeof(first_certificate),
+                          &first_certificate_size);
+  GenerateTestCertificate(second_certificate, sizeof(second_certificate),
+                          &second_certificate_size);
+
+  X509* first_x509 = ParseCertificate(first_certificate, first_certificate_size);
+  X509* second_x509 = ParseCertificate(second_certificate,
+                                       second_certificate_size);
+  ASSERT_NE(nullptr, first_x509);
+  ASSERT_NE(nullptr, second_x509);
+  ExpectCertificatesSemanticallyEquivalent(first_x509, second_x509);
+
+  uint8_t subject_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  uint8_t authority_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  GetSeeds(subject_seed, authority_seed);
+  EVP_PKEY* authority_key = nullptr;
+  ASSERT_EQ(kDiceResultOk,
+            DiceOpenSslMldsa65SetupKeyPairForTesting(authority_seed,
+                                                     &authority_key));
+  ASSERT_NE(nullptr, authority_key);
+  EXPECT_EQ(1, X509_verify(first_x509, authority_key));
+  EXPECT_EQ(1, X509_verify(second_x509, authority_key));
+
+  EVP_PKEY_free(authority_key);
+  X509_free(second_x509);
+  X509_free(first_x509);
 }
 
 TEST(DiceOpsTest, CertificateUsesMldsa65PublicKey) {
