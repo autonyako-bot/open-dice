@@ -41,8 +41,16 @@ Implemented operations used by the generic DICE flow:
 
 - `DiceHash`: SHA-512 via OpenSSL.
 - `DiceKdf`: HKDF-SHA512 via OpenSSL `EVP_KDF`.
-- ML-DSA-65 key derivation from the 32-byte DICE private-key seed using the
-  OpenSSL `ML-DSA-65` provider keygen path and `OSSL_PKEY_PARAM_ML_DSA_SEED`.
+- `DiceKeypairFromSeed`: ML-DSA-65 key derivation from the 32-byte DICE
+  private-key seed using the OpenSSL `ML-DSA-65` provider keygen path and
+  `OSSL_PKEY_PARAM_ML_DSA_SEED`. The raw public key is exported and the private
+  key buffer stores the original 32-byte seed for later signing.
+- `DiceSign`: pure ML-DSA-65 signing of the supplied message/challenge bytes by
+  reconstructing the OpenSSL key from the stored seed and calling
+  one-shot `EVP_DigestSign` with a `NULL` digest.
+- `DiceVerify`: pure ML-DSA-65 verification by importing the 1952-byte raw
+  public key with `EVP_PKEY_fromdata` and `OSSL_PKEY_PARAM_PUB_KEY`, then
+  calling one-shot `EVP_DigestVerify` with a `NULL` digest.
 - Raw public-key extraction with `OSSL_PKEY_PARAM_PUB_KEY`. The expected raw
   public-key length is 1952 bytes.
 - Certificate ID derivation from the full 1952-byte raw ML-DSA-65 public key,
@@ -108,12 +116,20 @@ Test coverage includes:
 
 - SHA-512 and HKDF-SHA512 known-answer tests.
 - Seed-derived ML-DSA-65 key determinism and raw public-key length checks.
+- Ops-level `DiceKeypairFromSeed`, `DiceSign`, and `DiceVerify` success checks,
+  plus negative checks for modified challenges, modified signatures, and wrong
+  public keys.
 - Certificate ID derivation from the full raw public key.
 - X.509 field, extension, DICE extension, ML-DSA-65 public key, and ML-DSA-65
   signature algorithm checks.
 - `DiceMainFlow` known CDI outputs and repeated-run CDI determinism.
 - Repeated certificate semantic equivalence without byte-parity requirements.
 - Partial and full DICE certificate chain verification through OpenSSL.
+- Functional certificate-chain plus challenge-response verification: generate a
+  root and layered DICE certificate chain, verify the full chain with OpenSSL,
+  derive the leaf keypair through the public ops API, sign a challenge with
+  `DiceSign`, extract the leaf public key from the final certificate, and verify
+  the challenge response with `DiceVerify`.
 - Buffer-too-small and invalid-input behavior for certificate/extension paths.
 
 There are no disabled future/skeleton tests for this backend. The GN target name
@@ -128,11 +144,14 @@ keeps the `_host_debug` suffix to make the host OpenSSL dependency explicit.
 - The code uses system OpenSSL headers and libcrypto while the repository also
   contains vendored BoringSSL. Keep the OpenSSL test/build target explicit to
   avoid accidental default-build coupling.
-- Pure ML-DSA X.509 signing is invoked with a `NULL` digest. Do not change this
-  to a prehash/digest-sign variant unless OpenSSL documentation and tests show
-  that the DICE profile should use that variant.
+- Pure ML-DSA X.509 signing is invoked with a `NULL` digest, and ops-level
+  challenge signing/verifying uses one-shot `EVP_DigestSign` /
+  `EVP_DigestVerify` with a `NULL` digest on the supplied bytes. Do not change
+  these to prehash variants unless OpenSSL documentation and tests show that the
+  DICE profile should use that variant.
 - Certificate-size and DER-byte outputs may vary across OpenSSL releases even
   when the certificate semantics and verification behavior remain valid.
 - The current OpenSSL backend implements the X.509 certificate path used by
-  `DiceMainFlow`. It does not alter the public ops API and does not provide a
-  separate public ML-DSA utility header.
+  `DiceMainFlow` and the public ops-level keypair/sign/verify APIs. It does not
+  alter the public ops API and does not provide a separate public ML-DSA utility
+  header.

@@ -69,6 +69,13 @@ IMPLEMENT_ASN1_FUNCTIONS(DiceExtensionAsn1)
 #if DICE_PUBLIC_KEY_BUFFER_SIZE != 1952
 #error "ML-DSA-65 needs 1952 bytes to store the public key."
 #endif
+#if DICE_PRIVATE_KEY_BUFFER_SIZE != 32
+#error \
+    "This ML-DSA-65 implementation uses 32 bytes from seed for the private key."
+#endif
+#if DICE_SIGNATURE_BUFFER_SIZE != 3309
+#error "ML-DSA-65 needs 3309 bytes to store the signature."
+#endif
 
 static void* ConstDataToOsslParamData(const uint8_t* data) {
   // OSSL_PARAM carries input octet strings as mutable void*, but EVP_KDF_derive
@@ -132,6 +139,43 @@ static DiceResult GetRawPublicKey(
     return kDiceResultPlatformError;
   }
   return kDiceResultOk;
+}
+
+static DiceResult ImportRawPublicKey(
+    const uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE], EVP_PKEY** key) {
+  if (public_key == NULL || key == NULL) {
+    return kDiceResultInvalidInput;
+  }
+  *key = NULL;
+
+  DiceResult result = kDiceResultPlatformError;
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
+  if (ctx == NULL) {
+    return result;
+  }
+  if (EVP_PKEY_fromdata_init(ctx) != 1) {
+    goto out;
+  }
+
+  OSSL_PARAM params[] = {
+      OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY,
+                                        ConstDataToOsslParamData(public_key),
+                                        DICE_PUBLIC_KEY_BUFFER_SIZE),
+      OSSL_PARAM_construct_end(),
+  };
+  if (EVP_PKEY_fromdata(ctx, key, EVP_PKEY_PUBLIC_KEY, params) != 1) {
+    goto out;
+  }
+
+  result = kDiceResultOk;
+
+out:
+  if (result != kDiceResultOk) {
+    EVP_PKEY_free(*key);
+    *key = NULL;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  return result;
 }
 
 static DiceResult GetIdFromKey(void* context, EVP_PKEY* key,
@@ -533,6 +577,117 @@ DiceResult DiceKdf(void* context, size_t length, const uint8_t* ikm,
 
 out:
   EVP_KDF_CTX_free(kctx);
+  return result;
+}
+
+DiceResult DiceKeypairFromSeed(
+    void* context, DicePrincipal principal,
+    const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE],
+    uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE],
+    uint8_t private_key[DICE_PRIVATE_KEY_BUFFER_SIZE]) {
+  (void)context;
+  (void)principal;
+  if (seed == NULL || public_key == NULL || private_key == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  EVP_PKEY* key = NULL;
+  DiceResult result = SetupKeyPair(seed, &key);
+  if (result != kDiceResultOk) {
+    return result;
+  }
+
+  size_t public_key_size = 0;
+  result = GetRawPublicKey(key, public_key, &public_key_size);
+  if (result == kDiceResultOk) {
+    memcpy(private_key, seed, DICE_PRIVATE_KEY_BUFFER_SIZE);
+  }
+
+  EVP_PKEY_free(key);
+  return result;
+}
+
+DiceResult DiceSign(void* context, const uint8_t* message, size_t message_size,
+                    const uint8_t private_key[DICE_PRIVATE_KEY_BUFFER_SIZE],
+                    uint8_t signature[DICE_SIGNATURE_BUFFER_SIZE]) {
+  (void)context;
+  if ((message == NULL && message_size != 0) || private_key == NULL ||
+      signature == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  DiceResult result = kDiceResultPlatformError;
+  EVP_PKEY* key = NULL;
+  EVP_MD_CTX* sign_ctx = NULL;
+
+  result = SetupKeyPair(private_key, &key);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+  sign_ctx = EVP_MD_CTX_new();
+  if (sign_ctx == NULL) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  if (EVP_DigestSignInit(sign_ctx, NULL, NULL, NULL, key) != 1) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+
+  size_t signature_size = DICE_SIGNATURE_BUFFER_SIZE;
+  if (EVP_DigestSign(sign_ctx, signature, &signature_size, message,
+                     message_size) != 1 ||
+      signature_size != DICE_SIGNATURE_BUFFER_SIZE) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+
+  result = kDiceResultOk;
+
+out:
+  EVP_MD_CTX_free(sign_ctx);
+  EVP_PKEY_free(key);
+  return result;
+}
+
+DiceResult DiceVerify(void* context, const uint8_t* message,
+                      size_t message_size,
+                      const uint8_t signature[DICE_SIGNATURE_BUFFER_SIZE],
+                      const uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE]) {
+  (void)context;
+  if ((message == NULL && message_size != 0) || signature == NULL ||
+      public_key == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  DiceResult result = kDiceResultPlatformError;
+  EVP_PKEY* key = NULL;
+  EVP_MD_CTX* verify_ctx = NULL;
+
+  result = ImportRawPublicKey(public_key, &key);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+  verify_ctx = EVP_MD_CTX_new();
+  if (verify_ctx == NULL) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  if (EVP_DigestVerifyInit(verify_ctx, NULL, NULL, NULL, key) != 1) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  if (EVP_DigestVerify(verify_ctx, signature, DICE_SIGNATURE_BUFFER_SIZE,
+                       message, message_size) != 1) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+
+  result = kDiceResultOk;
+
+out:
+  EVP_MD_CTX_free(verify_ctx);
+  EVP_PKEY_free(key);
   return result;
 }
 

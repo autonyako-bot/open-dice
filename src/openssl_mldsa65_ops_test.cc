@@ -534,6 +534,76 @@ TEST(DiceOpsTest, RawPublicKeyExtractionReportsFullMldsa65Length) {
   EVP_PKEY_free(key);
 }
 
+TEST(DiceOpsTest, KeypairFromSeedSignsAndVerifiesChallenge) {
+  uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  for (size_t i = 0; i < sizeof(seed); ++i) {
+    seed[i] = static_cast<uint8_t>(0x30 + i);
+  }
+  const uint8_t challenge[] = "OpenDICE ML-DSA-65 challenge";
+
+  uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  uint8_t private_key[DICE_PRIVATE_KEY_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceKeypairFromSeed(/*context=*/nullptr, kDicePrincipalSubject,
+                                seed, public_key, private_key));
+  ExpectBytesEqual(seed, private_key, sizeof(seed));
+
+  uint8_t signature[DICE_SIGNATURE_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceSign(/*context=*/nullptr, challenge, sizeof(challenge),
+                     private_key, signature));
+  EXPECT_EQ(kDiceResultOk,
+            DiceVerify(/*context=*/nullptr, challenge, sizeof(challenge),
+                       signature, public_key));
+}
+
+TEST(DiceOpsTest, VerifyRejectsModifiedChallengeSignatureAndWrongKey) {
+  uint8_t first_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  uint8_t second_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  for (size_t i = 0; i < sizeof(first_seed); ++i) {
+    first_seed[i] = static_cast<uint8_t>(0x50 + i);
+    second_seed[i] = static_cast<uint8_t>(0xa0 + i);
+  }
+  uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  uint8_t private_key[DICE_PRIVATE_KEY_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceKeypairFromSeed(/*context=*/nullptr, kDicePrincipalSubject,
+                                first_seed, public_key, private_key));
+  uint8_t wrong_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  uint8_t wrong_private_key[DICE_PRIVATE_KEY_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceKeypairFromSeed(/*context=*/nullptr, kDicePrincipalSubject,
+                                second_seed, wrong_public_key,
+                                wrong_private_key));
+
+  uint8_t challenge[] = "OpenDICE ML-DSA-65 negative challenge";
+  uint8_t signature[DICE_SIGNATURE_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceSign(/*context=*/nullptr, challenge, sizeof(challenge),
+                     private_key, signature));
+  ASSERT_EQ(kDiceResultOk,
+            DiceVerify(/*context=*/nullptr, challenge, sizeof(challenge),
+                       signature, public_key));
+
+  uint8_t modified_challenge[sizeof(challenge)] = {};
+  memcpy(modified_challenge, challenge, sizeof(challenge));
+  modified_challenge[0] ^= 0x01;
+  EXPECT_NE(kDiceResultOk,
+            DiceVerify(/*context=*/nullptr, modified_challenge,
+                       sizeof(modified_challenge), signature, public_key));
+
+  uint8_t modified_signature[DICE_SIGNATURE_BUFFER_SIZE] = {};
+  memcpy(modified_signature, signature, sizeof(signature));
+  modified_signature[0] ^= 0x01;
+  EXPECT_NE(kDiceResultOk,
+            DiceVerify(/*context=*/nullptr, challenge, sizeof(challenge),
+                       modified_signature, public_key));
+
+  EXPECT_NE(kDiceResultOk,
+            DiceVerify(/*context=*/nullptr, challenge, sizeof(challenge),
+                       signature, wrong_public_key));
+}
+
 TEST(DiceOpsTest, GetIdFromKeyIsDeterministicForSameSeed) {
   uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
   for (size_t i = 0; i < sizeof(seed); ++i) {
@@ -927,6 +997,58 @@ TEST(DiceOpsTest, FullCertChain) {
   ExpectOpenSslVerifiesDiceChain(states, /*first_state=*/0,
                                  /*num_states=*/kNumLayers + 1,
                                  /*is_partial_chain=*/false);
+}
+
+TEST(DiceOpsTest, CertificateChainAndChallengeResponseVerify) {
+  constexpr size_t kNumLayers = 7;
+  TestState states[kNumLayers + 1] = {};
+  GenerateCertificateChain(states, kNumLayers);
+  GenerateSelfSignedRootFromCdi(states[0].cdi_attest, states[0].certificate,
+                                sizeof(states[0].certificate),
+                                &states[0].certificate_size);
+
+  ExpectOpenSslVerifiesDiceChain(states, /*first_state=*/0,
+                                 /*num_states=*/kNumLayers + 1,
+                                 /*is_partial_chain=*/false);
+
+  uint8_t leaf_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceDeriveCdiPrivateKeySeed(/*context=*/nullptr,
+                                        states[kNumLayers].cdi_attest,
+                                        leaf_seed));
+  uint8_t leaf_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  uint8_t leaf_private_key[DICE_PRIVATE_KEY_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceKeypairFromSeed(/*context=*/nullptr, kDicePrincipalSubject,
+                                leaf_seed, leaf_public_key, leaf_private_key));
+
+  X509* leaf = ParseCertificate(states[kNumLayers].certificate,
+                                states[kNumLayers].certificate_size);
+  ASSERT_NE(nullptr, leaf);
+  EVP_PKEY* leaf_cert_key = X509_get_pubkey(leaf);
+  ASSERT_NE(nullptr, leaf_cert_key);
+  uint8_t leaf_cert_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  size_t leaf_cert_public_key_size = 0;
+  ASSERT_EQ(1, EVP_PKEY_get_octet_string_param(
+                   leaf_cert_key, OSSL_PKEY_PARAM_PUB_KEY,
+                   leaf_cert_public_key, sizeof(leaf_cert_public_key),
+                   &leaf_cert_public_key_size));
+  ASSERT_EQ(sizeof(leaf_cert_public_key), leaf_cert_public_key_size);
+  ExpectBytesEqual(leaf_public_key, leaf_cert_public_key,
+                   sizeof(leaf_public_key));
+
+  const uint8_t challenge[] =
+      "OpenDICE OpenSSL ML-DSA-65 challenge-response test";
+  uint8_t signature[DICE_SIGNATURE_BUFFER_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceSign(/*context=*/nullptr, challenge, sizeof(challenge),
+                     leaf_private_key, signature));
+  EXPECT_EQ(kDiceResultOk,
+            DiceVerify(/*context=*/nullptr, challenge, sizeof(challenge),
+                       signature, leaf_cert_public_key));
+
+  EVP_PKEY_free(leaf_cert_key);
+  X509_free(leaf);
 }
 
 TEST(DiceOpsTest, RepeatedCertificatesAreSemanticallyEquivalentAndVerify) {
