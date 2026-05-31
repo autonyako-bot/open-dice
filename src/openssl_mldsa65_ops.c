@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include <openssl/core_names.h>
+#include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/params.h>
 #include <openssl/sha.h>
@@ -35,6 +36,53 @@ static void* ConstDataToOsslParamData(const uint8_t* data) {
   // treats the HKDF key/salt/info parameters as input-only.
   return (void*)(uintptr_t)data;
 }
+
+static DiceResult SetupKeyPair(
+    const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key) {
+  if (seed == NULL || key == NULL) {
+    return kDiceResultInvalidInput;
+  }
+  *key = NULL;
+
+  DiceResult result = kDiceResultPlatformError;
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
+  if (ctx == NULL) {
+    return result;
+  }
+  if (EVP_PKEY_keygen_init(ctx) != 1) {
+    goto out;
+  }
+
+  OSSL_PARAM params[] = {
+      OSSL_PARAM_construct_octet_string(
+          OSSL_PKEY_PARAM_ML_DSA_SEED, ConstDataToOsslParamData(seed),
+          DICE_PRIVATE_KEY_SEED_SIZE),
+      OSSL_PARAM_construct_end(),
+  };
+  if (EVP_PKEY_CTX_set_params(ctx, params) != 1) {
+    goto out;
+  }
+  if (EVP_PKEY_keygen(ctx, key) != 1) {
+    goto out;
+  }
+
+  result = kDiceResultOk;
+
+out:
+  if (result != kDiceResultOk) {
+    EVP_PKEY_free(*key);
+    *key = NULL;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  return result;
+}
+
+#if defined(DICE_OPENSSL_MLDSA65_TESTING)
+DiceResult DiceOpenSslMldsa65SetupKeyPairForTesting(
+    const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key) {
+  return SetupKeyPair(seed, key);
+}
+#endif
 
 DiceResult DiceHash(void* context, const uint8_t* input, size_t input_size,
                     uint8_t output[DICE_HASH_SIZE]) {

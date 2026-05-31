@@ -252,6 +252,25 @@ pw_static_library("dice_with_openssl_mldsa65_ops") {
   ]
 }
 
+pw_static_library("dice_with_openssl_mldsa65_ops_testing") {
+  public = [
+    "include/dice/dice.h",
+    "include/dice/utils.h",
+  ]
+  sources = [
+    "src/clear_memory.c",
+    "src/dice.c",
+    "src/openssl_mldsa65_ops.c",
+    "src/utils.c",
+  ]
+  defines = [ "DICE_OPENSSL_MLDSA65_TESTING" ]
+  all_dependent_configs = [
+    ":openssl_mldsa65_ops_config",
+    ":openssl_crypto_link_config",
+    ":example_profile",
+  ]
+}
+
 config("mbedtls_ops_config") {
   include_dirs = [ "//include//dice/config/mbedtls_ecdsa_p256" ]
   defines = [ "MBEDTLS_ALLOW_PRIVATE_ACCESS" ]
@@ -547,7 +566,7 @@ pw_test("boringssl_mldsa87_ops_test") {
 
 pw_test("openssl_mldsa65_ops_test") {
   sources = [ "src/openssl_mldsa65_ops_test.cc" ]
-  deps = [ ":dice_with_openssl_mldsa65_ops" ]
+  deps = [ ":dice_with_openssl_mldsa65_ops_testing" ]
 }
 
 # Keep the OpenSSL skeleton test explicitly buildable under the host toolchain
