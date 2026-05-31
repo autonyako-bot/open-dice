@@ -51,6 +51,18 @@ namespace {
 static_assert(DICE_PUBLIC_KEY_BUFFER_SIZE == 1952,
               "ML-DSA-65 public keys are 1952 bytes");
 
+constexpr uint8_t kExpectedOpenSslCdiAttestZeroInput[DICE_CDI_SIZE] = {
+    0xe0, 0x74, 0x79, 0xa6, 0xd2, 0xc0, 0x61, 0x36,
+    0x15, 0x71, 0x7f, 0x72, 0x69, 0xb2, 0xfa, 0xd6,
+    0x0e, 0xc8, 0x16, 0x6f, 0xdb, 0x03, 0x48, 0xec,
+    0x2e, 0x2f, 0x91, 0xc6, 0x9e, 0x00, 0xe4, 0xb7};
+
+constexpr uint8_t kExpectedOpenSslCdiSealZeroInput[DICE_CDI_SIZE] = {
+    0x22, 0x55, 0x5a, 0xde, 0x74, 0x64, 0xfe, 0xcd,
+    0x62, 0x1a, 0x9b, 0xa0, 0x0a, 0x92, 0x08, 0xc8,
+    0xae, 0xac, 0x2a, 0xa5, 0x81, 0x42, 0x76, 0x44,
+    0x1a, 0x61, 0x1b, 0x5b, 0xd1, 0x21, 0x92, 0xee};
+
 DiceResult RunDiceMainFlow(const DiceInputValues& input_values,
                            size_t certificate_buffer_size, uint8_t* certificate,
                            size_t* certificate_size,
@@ -63,18 +75,6 @@ DiceResult RunDiceMainFlow(const DiceInputValues& input_values,
                       certificate_size, next_cdi_attest, next_cdi_seal);
 }
 
-void ExpectSkeletonPlatformError(const DiceInputValues& input_values,
-                                 size_t certificate_buffer_size) {
-  uint8_t certificate[4096] = {};
-  size_t certificate_size = 0;
-  uint8_t next_cdi_attest[DICE_CDI_SIZE] = {};
-  uint8_t next_cdi_seal[DICE_CDI_SIZE] = {};
-
-  EXPECT_EQ(kDiceResultPlatformError,
-            RunDiceMainFlow(input_values, certificate_buffer_size, certificate,
-                            &certificate_size, next_cdi_attest, next_cdi_seal));
-}
-
 DiceInputValues DefaultInputValues() {
   DiceInputValues input_values = {};
   input_values.config_type = kDiceConfigTypeInline;
@@ -85,6 +85,38 @@ DiceInputValues DefaultInputValues() {
 void ExpectBytesEqual(const uint8_t* expected, const uint8_t* actual,
                       size_t size) {
   EXPECT_EQ(0, memcmp(expected, actual, size));
+}
+
+void GetSeeds(uint8_t subject_seed[DICE_PRIVATE_KEY_SEED_SIZE],
+              uint8_t authority_seed[DICE_PRIVATE_KEY_SEED_SIZE]) {
+  for (size_t i = 0; i < DICE_PRIVATE_KEY_SEED_SIZE; ++i) {
+    subject_seed[i] = static_cast<uint8_t>(i);
+    authority_seed[i] = static_cast<uint8_t>(0x80 + i);
+  }
+}
+
+void GenerateTestCertificate(uint8_t* certificate, size_t certificate_size,
+                             size_t* actual_size) {
+  uint8_t subject_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  uint8_t authority_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  GetSeeds(subject_seed, authority_seed);
+  DiceInputValues input_values = DefaultInputValues();
+  ASSERT_EQ(kDiceResultOk,
+            DiceGenerateCertificate(/*context=*/nullptr, subject_seed,
+                                    authority_seed, &input_values,
+                                    certificate_size, certificate,
+                                    actual_size));
+}
+
+X509* ParseCertificate(const uint8_t* certificate, size_t certificate_size) {
+  const uint8_t* in = certificate;
+  return d2i_X509(nullptr, &in, certificate_size);
+}
+
+void ExpectMldsa65Algorithm(const ASN1_OBJECT* object) {
+  char oid[80] = {};
+  ASSERT_GT(OBJ_obj2txt(oid, sizeof(oid), object, /*no_name=*/1), 0);
+  EXPECT_STREQ("2.16.840.1.101.3.4.3.18", oid);
 }
 
 struct Asn1Reader {
@@ -615,107 +647,113 @@ TEST(DiceOpsTest, DiceExtensionReportsBufferTooSmall) {
   EXPECT_NE(static_cast<size_t>(0), extension_size);
 }
 
-TEST(DiceOpsTest, SkeletonReturnsPlatformError) {
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
+TEST(DiceOpsTest, DiceMainFlowGeneratesCertificateAndKnownCdis) {
+  uint8_t certificate[8192] = {};
+  size_t certificate_size = 0;
+  uint8_t next_cdi_attest[DICE_CDI_SIZE] = {};
+  uint8_t next_cdi_seal[DICE_CDI_SIZE] = {};
+
+  ASSERT_EQ(kDiceResultOk,
+            RunDiceMainFlow(DefaultInputValues(), sizeof(certificate),
+                            certificate, &certificate_size, next_cdi_attest,
+                            next_cdi_seal));
+  EXPECT_GT(certificate_size, static_cast<size_t>(0));
+  ExpectBytesEqual(kExpectedOpenSslCdiAttestZeroInput, next_cdi_attest,
+                   DICE_CDI_SIZE);
+  ExpectBytesEqual(kExpectedOpenSslCdiSealZeroInput, next_cdi_seal,
+                   DICE_CDI_SIZE);
+
+  X509* x509 = ParseCertificate(certificate, certificate_size);
+  ASSERT_NE(nullptr, x509);
+  X509_free(x509);
 }
 
-TEST(DiceOpsTest, SkeletonPropagatesPlatformErrorBeforeCertificateChecks) {
-  ExpectSkeletonPlatformError(DefaultInputValues(), 1);
+TEST(DiceOpsTest, CertificateParsesAsX509) {
+  uint8_t certificate[8192] = {};
+  size_t certificate_size = 0;
+  GenerateTestCertificate(certificate, sizeof(certificate), &certificate_size);
+
+  X509* x509 = ParseCertificate(certificate, certificate_size);
+  ASSERT_NE(nullptr, x509);
+  X509_free(x509);
 }
 
-// The following disabled tests preserve the Phase 1 semantic coverage map while
-// the OpenSSL ML-DSA-65 backend remains a Phase 2 skeleton. They intentionally
-// avoid fixed DER payloads and byte offsets; when the backend is implemented,
-// re-enable them with parser- and property-based assertions over generated
-// certificates and signatures.
+TEST(DiceOpsTest, CertificateUsesMldsa65PublicKey) {
+  uint8_t certificate[8192] = {};
+  size_t certificate_size = 0;
+  GenerateTestCertificate(certificate, sizeof(certificate), &certificate_size);
 
-TEST(DiceOpsFutureTest, DISABLED_KnownAnswerZeroInput) {
-  // Intent: all-zero/default inputs should produce a stable certificate shape
-  // and CDI outputs for a fixed implementation profile.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
+  X509* x509 = ParseCertificate(certificate, certificate_size);
+  ASSERT_NE(nullptr, x509);
+  EVP_PKEY* subject_key = X509_get_pubkey(x509);
+  ASSERT_NE(nullptr, subject_key);
+  EXPECT_EQ(1, EVP_PKEY_is_a(subject_key, "ML-DSA-65"));
+
+  EVP_PKEY_free(subject_key);
+  X509_free(x509);
 }
 
-TEST(DiceOpsFutureTest, DISABLED_KnownAnswerHashOnlyInput) {
-  // Intent: changing only code_hash should affect the derived CDI/certificate.
+TEST(DiceOpsTest, CertificateUsesMldsa65Signature) {
+  uint8_t certificate[8192] = {};
+  size_t certificate_size = 0;
+  uint8_t subject_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  uint8_t authority_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  GetSeeds(subject_seed, authority_seed);
   DiceInputValues input_values = DefaultInputValues();
-  input_values.code_hash[0] = 0x01;
-  ExpectSkeletonPlatformError(input_values, 4096);
+  ASSERT_EQ(kDiceResultOk,
+            DiceGenerateCertificate(/*context=*/nullptr, subject_seed,
+                                    authority_seed, &input_values,
+                                    sizeof(certificate), certificate,
+                                    &certificate_size));
+
+  X509* x509 = ParseCertificate(certificate, certificate_size);
+  ASSERT_NE(nullptr, x509);
+
+  const ASN1_BIT_STRING* signature = nullptr;
+  const X509_ALGOR* signature_algorithm = nullptr;
+  X509_get0_signature(&signature, &signature_algorithm, x509);
+  ASSERT_NE(nullptr, signature);
+  ASSERT_NE(nullptr, signature_algorithm);
+  ExpectMldsa65Algorithm(signature_algorithm->algorithm);
+
+  EVP_PKEY* authority_key = nullptr;
+  ASSERT_EQ(kDiceResultOk,
+            DiceOpenSslMldsa65SetupKeyPairForTesting(authority_seed,
+                                                     &authority_key));
+  ASSERT_NE(nullptr, authority_key);
+  EXPECT_EQ(1, X509_verify(x509, authority_key));
+
+  EVP_PKEY_free(authority_key);
+  X509_free(x509);
 }
 
-TEST(DiceOpsFutureTest, DISABLED_KnownAnswerDescriptorInput) {
-  // Intent: descriptor-mode inputs should be represented without assuming DER
-  // offsets or exact payload bytes.
-  static const uint8_t kDescriptor[] = {0x01, 0x02, 0x03};
+TEST(DiceOpsTest, CertificateReportsBufferTooSmall) {
+  uint8_t subject_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  uint8_t authority_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  GetSeeds(subject_seed, authority_seed);
   DiceInputValues input_values = DefaultInputValues();
-  input_values.config_type = kDiceConfigTypeDescriptor;
-  input_values.config_descriptor = kDescriptor;
-  input_values.config_descriptor_size = sizeof(kDescriptor);
-  ExpectSkeletonPlatformError(input_values, 4096);
+  uint8_t certificate[1] = {};
+  size_t certificate_size = 0;
+
+  EXPECT_EQ(kDiceResultBufferTooSmall,
+            DiceGenerateCertificate(/*context=*/nullptr, subject_seed,
+                                    authority_seed, &input_values,
+                                    sizeof(certificate), certificate,
+                                    &certificate_size));
+  EXPECT_GT(certificate_size, sizeof(certificate));
 }
 
-TEST(DiceOpsFutureTest, DISABLED_NonZeroMode) {
-  // Intent: non-normal DICE modes should be encoded and signed correctly.
-  DiceInputValues input_values = DefaultInputValues();
-  input_values.mode = kDiceModeDebug;
-  ExpectSkeletonPlatformError(input_values, 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_ProfileName) {
-  // Intent: the selected DICE profile name should be reflected in the parsed
-  // certificate/profile extension when applicable.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_LargeInputs) {
-  // Intent: large opaque descriptors should be handled via length-aware
-  // parsing, not fixed offsets.
-  static const uint8_t kLargeDescriptor[1024] = {};
-  DiceInputValues input_values = DefaultInputValues();
-  input_values.code_descriptor = kLargeDescriptor;
-  input_values.code_descriptor_size = sizeof(kLargeDescriptor);
-  ExpectSkeletonPlatformError(input_values, 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_InvalidConfigType) {
-  // Intent: invalid config_type values should fail cleanly.
+TEST(DiceOpsTest, InvalidConfigTypeFailsCleanly) {
+  uint8_t certificate[8192] = {};
+  size_t certificate_size = 0;
+  uint8_t next_cdi_attest[DICE_CDI_SIZE] = {};
+  uint8_t next_cdi_seal[DICE_CDI_SIZE] = {};
   DiceInputValues input_values = DefaultInputValues();
   input_values.config_type = static_cast<DiceConfigType>(0xff);
-  ExpectSkeletonPlatformError(input_values, 4096);
-}
 
-TEST(DiceOpsFutureTest, DISABLED_PartialCertChain) {
-  // Intent: generated leaf certificates should be verifiable with an explicitly
-  // supplied authority key/certificate when the chain is incomplete.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_FullCertChain) {
-  // Intent: a complete generated DICE certificate chain should verify end to
-  // end using parsed X.509 relationships.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_CertificateParsesAsX509) {
-  // Intent: generated certificates should parse as X.509 using OpenSSL APIs.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_CertificateUsesMldsa65PublicKey) {
-  // Intent: the parsed SubjectPublicKeyInfo should identify an ML-DSA-65 public
-  // key without depending on encoded byte offsets.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_CertificateUsesMldsa65Signature) {
-  // Intent: the parsed certificate signature algorithm and signature should be
-  // ML-DSA-65 and verify against the issuer public key.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 4096);
-}
-
-TEST(DiceOpsFutureTest, DISABLED_BufferTooSmall) {
-  // Intent: implemented certificate generation should report the required size
-  // when the caller's output buffer is too small.
-  ExpectSkeletonPlatformError(DefaultInputValues(), 1);
+  EXPECT_EQ(kDiceResultInvalidInput,
+            RunDiceMainFlow(input_values, sizeof(certificate), certificate,
+                            &certificate_size, next_cdi_attest, next_cdi_seal));
 }
 
 }  // namespace

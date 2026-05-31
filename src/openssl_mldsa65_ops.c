@@ -14,9 +14,8 @@
 
 // OpenSSL ML-DSA-65 implementation of the DICE ops interface.
 //
-// Phase 3 implements the hash/KDF portions used by the generic DICE flow. The
-// certificate-generation operation remains a skeleton until the ML-DSA-65 X.509
-// work lands.
+// Implements hash/KDF/key generation and X.509 certificate generation for the
+// generic DICE flow using OpenSSL's ML-DSA-65 support.
 //
 #include <limits.h>
 #include <openssl/asn1.h>
@@ -543,12 +542,87 @@ DiceResult DiceGenerateCertificate(
     const uint8_t authority_private_key_seed[DICE_PRIVATE_KEY_SEED_SIZE],
     const DiceInputValues* input_values, size_t certificate_buffer_size,
     uint8_t* certificate, size_t* certificate_actual_size) {
-  (void)context;
-  (void)subject_private_key_seed;
-  (void)authority_private_key_seed;
-  (void)input_values;
-  (void)certificate_buffer_size;
-  (void)certificate;
-  (void)certificate_actual_size;
-  return kDiceResultPlatformError;
+  if (subject_private_key_seed == NULL || authority_private_key_seed == NULL ||
+      input_values == NULL || certificate_actual_size == NULL ||
+      (certificate == NULL && certificate_buffer_size != 0)) {
+    return kDiceResultInvalidInput;
+  }
+
+  DiceResult result = kDiceResultPlatformError;
+  EVP_PKEY* authority_key = NULL;
+  EVP_PKEY* subject_key = NULL;
+  X509* x509 = NULL;
+
+  result = SetupKeyPair(authority_private_key_seed, &authority_key);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+  uint8_t authority_id[DICE_ID_SIZE] = {0};
+  result = GetIdFromKey(context, authority_key, authority_id);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+
+  result = SetupKeyPair(subject_private_key_seed, &subject_key);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+  uint8_t subject_id[DICE_ID_SIZE] = {0};
+  result = GetIdFromKey(context, subject_key, subject_id);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+
+  x509 = X509_new();
+  if (x509 == NULL) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+
+  if (X509_set_pubkey(x509, subject_key) != 1) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+
+  result = AddStandardFields(x509, subject_id, authority_id);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+  result = AddStandardExtensions(x509, subject_id, authority_id);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+  result = AddDiceExtension(input_values, x509);
+  if (result != kDiceResultOk) {
+    goto out;
+  }
+
+  if (X509_sign(x509, authority_key, NULL) <= 0) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+
+  int encoded_size = i2d_X509(x509, NULL);
+  if (encoded_size < 0) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  *certificate_actual_size = (size_t)encoded_size;
+  if (certificate_buffer_size < *certificate_actual_size) {
+    result = kDiceResultBufferTooSmall;
+    goto out;
+  }
+
+  uint8_t* out_pos = certificate;
+  if (i2d_X509(x509, &out_pos) != encoded_size) {
+    result = kDiceResultPlatformError;
+    goto out;
+  }
+  result = kDiceResultOk;
+
+out:
+  X509_free(x509);
+  EVP_PKEY_free(subject_key);
+  EVP_PKEY_free(authority_key);
+  return result;
 }
