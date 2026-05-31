@@ -20,6 +20,20 @@ import("$dir_pw_build/python_venv.gni")
 import("$dir_pw_build/target_types.gni")
 import("$dir_pw_unit_test/test.gni")
 
+declare_args() {
+  # System OpenSSL headers and libcrypto used only by the OpenSSL ML-DSA-65
+  # skeleton target. The include defaults match libssl-dev on Linux hosts;
+  # override these when building with a non-standard OpenSSL installation, for
+  # example:
+  #   gn gen out --args='opendice_system_openssl_include_dirs=["/opt/ossl/include"] '
+  #       'opendice_system_openssl_lib_dir="/opt/ossl/lib"'
+  opendice_system_openssl_include_dirs = [
+    "/usr/include",
+    "/usr/include/x86_64-linux-gnu",
+  ]
+  opendice_system_openssl_lib_dir = "/usr/lib/x86_64-linux-gnu"
+}
+
 group("default") {
   deps = [
     ":fuzzers(//toolchains:host_fuzz)",
@@ -89,6 +103,27 @@ config("boringssl_mldsa65_ops_config") {
 
 config("openssl_mldsa65_ops_config") {
   include_dirs = [ "//include/dice/config/openssl_mldsa_65" ]
+
+  # Use -idirafter so the Pigweed sysroot remains authoritative for libc/C++
+  # headers while still allowing host OpenSSL headers that the sysroot lacks.
+  cflags = []
+  foreach(dir, opendice_system_openssl_include_dirs) {
+    cflags += [
+      "-idirafter",
+      dir,
+    ]
+  }
+}
+
+config("openssl_crypto_link_config") {
+  if (opendice_system_openssl_lib_dir != "") {
+    # Link the configured libcrypto file directly rather than adding a host
+    # library search directory; with the Pigweed sysroot, a host -L path can make
+    # lld select incompatible libc startup objects.
+    ldflags = [ opendice_system_openssl_lib_dir + "/libcrypto.so" ]
+  } else {
+    libs = [ "crypto" ]
+  }
 }
 
 config("boringssl_mldsa87_ops_config") {
@@ -212,6 +247,7 @@ pw_static_library("dice_with_openssl_mldsa65_ops") {
   ]
   all_dependent_configs = [
     ":openssl_mldsa65_ops_config",
+    ":openssl_crypto_link_config",
     ":example_profile",
   ]
 }

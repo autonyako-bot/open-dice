@@ -12,36 +12,88 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-// Skeleton OpenSSL ML-DSA-65 implementation of the DICE ops interface.
-
+// OpenSSL ML-DSA-65 implementation of the DICE ops interface.
+//
+// Phase 3 implements the hash/KDF portions used by the generic DICE flow. The
+// certificate-generation operation remains a skeleton until the ML-DSA-65 X.509
+// work lands.
+//
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include <openssl/core_names.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
+#include <openssl/sha.h>
 
 #include "dice/dice.h"
 #include "dice/ops.h"
 
+static void* ConstDataToOsslParamData(const uint8_t* data) {
+  // OSSL_PARAM carries input octet strings as mutable void*, but EVP_KDF_derive
+  // treats the HKDF key/salt/info parameters as input-only.
+  return (void*)(uintptr_t)data;
+}
+
 DiceResult DiceHash(void* context, const uint8_t* input, size_t input_size,
                     uint8_t output[DICE_HASH_SIZE]) {
   (void)context;
-  (void)input;
-  (void)input_size;
-  (void)output;
-  return kDiceResultPlatformError;
+  if (SHA512(input, input_size, output) == NULL) {
+    return kDiceResultPlatformError;
+  }
+  return kDiceResultOk;
 }
 
 DiceResult DiceKdf(void* context, size_t length, const uint8_t* ikm,
                    size_t ikm_size, const uint8_t* salt, size_t salt_size,
                    const uint8_t* info, size_t info_size, uint8_t* output) {
   (void)context;
-  (void)length;
-  (void)ikm;
-  (void)ikm_size;
-  (void)salt;
-  (void)salt_size;
-  (void)info;
-  (void)info_size;
-  (void)output;
-  return kDiceResultPlatformError;
+  if (ikm_size > INT_MAX || salt_size > INT_MAX || info_size > INT_MAX) {
+    return kDiceResultInvalidInput;
+  }
+  static const uint8_t kEmptyBuffer[1] = {0};
+  if (ikm == NULL && ikm_size == 0) {
+    ikm = kEmptyBuffer;
+  }
+  if (salt == NULL && salt_size == 0) {
+    salt = kEmptyBuffer;
+  }
+  if (info == NULL && info_size == 0) {
+    info = kEmptyBuffer;
+  }
+
+  DiceResult result = kDiceResultPlatformError;
+  EVP_KDF* kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+  if (kdf == NULL) {
+    return result;
+  }
+  EVP_KDF_CTX* kctx = EVP_KDF_CTX_new(kdf);
+  EVP_KDF_free(kdf);
+  if (kctx == NULL) {
+    return result;
+  }
+
+  OSSL_PARAM params[] = {
+      OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA512", 0),
+      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,
+                                        ConstDataToOsslParamData(ikm), ikm_size),
+      OSSL_PARAM_construct_octet_string(
+          OSSL_KDF_PARAM_SALT, ConstDataToOsslParamData(salt), salt_size),
+      OSSL_PARAM_construct_octet_string(
+          OSSL_KDF_PARAM_INFO, ConstDataToOsslParamData(info), info_size),
+      OSSL_PARAM_construct_end(),
+  };
+
+  if (EVP_KDF_derive(kctx, output, length, params) != 1) {
+    goto out;
+  }
+
+  result = kDiceResultOk;
+
+out:
+  EVP_KDF_CTX_free(kctx);
+  return result;
 }
 
 DiceResult DiceGenerateCertificate(
