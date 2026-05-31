@@ -12,12 +12,11 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-
-#include <openssl/core_names.h>
-#include <openssl/evp.h>
 
 #include "dice/dice.h"
 #include "dice/ops.h"
@@ -25,6 +24,11 @@
 
 extern "C" DiceResult DiceOpenSslMldsa65SetupKeyPairForTesting(
     const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key);
+extern "C" DiceResult DiceOpenSslMldsa65GetRawPublicKeyForTesting(
+    EVP_PKEY* key, uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE],
+    size_t* public_key_size);
+extern "C" DiceResult DiceOpenSslMldsa65GetIdFromKeyForTesting(
+    void* context, EVP_PKEY* key, uint8_t id[DICE_ID_SIZE]);
 
 namespace {
 
@@ -32,8 +36,7 @@ static_assert(DICE_PUBLIC_KEY_BUFFER_SIZE == 1952,
               "ML-DSA-65 public keys are 1952 bytes");
 
 DiceResult RunDiceMainFlow(const DiceInputValues& input_values,
-                           size_t certificate_buffer_size,
-                           uint8_t* certificate,
+                           size_t certificate_buffer_size, uint8_t* certificate,
                            size_t* certificate_size,
                            uint8_t next_cdi_attest[DICE_CDI_SIZE],
                            uint8_t next_cdi_seal[DICE_CDI_SIZE]) {
@@ -53,8 +56,7 @@ void ExpectSkeletonPlatformError(const DiceInputValues& input_values,
 
   EXPECT_EQ(kDiceResultPlatformError,
             RunDiceMainFlow(input_values, certificate_buffer_size, certificate,
-                            &certificate_size, next_cdi_attest,
-                            next_cdi_seal));
+                            &certificate_size, next_cdi_attest, next_cdi_seal));
 }
 
 DiceInputValues DefaultInputValues() {
@@ -69,11 +71,10 @@ void ExpectBytesEqual(const uint8_t* expected, const uint8_t* actual,
   EXPECT_EQ(0, memcmp(expected, actual, size));
 }
 
-void ExpectKeyFromSeed(
-    const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key,
-    uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE]) {
-  ASSERT_EQ(kDiceResultOk,
-            DiceOpenSslMldsa65SetupKeyPairForTesting(seed, key));
+void ExpectKeyFromSeed(const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE],
+                       EVP_PKEY** key,
+                       uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE]) {
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65SetupKeyPairForTesting(seed, key));
   ASSERT_NE(nullptr, *key);
   EXPECT_EQ(1, EVP_PKEY_is_a(*key, "ML-DSA-65"));
 
@@ -110,8 +111,8 @@ TEST(DiceOpsTest, HashAbcInput) {
       0x0e, 0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f};
   uint8_t output[DICE_HASH_SIZE] = {};
 
-  EXPECT_EQ(kDiceResultOk, DiceHash(/*context=*/nullptr, kInput,
-                                    sizeof(kInput), output));
+  EXPECT_EQ(kDiceResultOk,
+            DiceHash(/*context=*/nullptr, kInput, sizeof(kInput), output));
   ExpectBytesEqual(kExpected, output, sizeof(kExpected));
 }
 
@@ -129,8 +130,8 @@ TEST(DiceOpsTest, HashFixed256ByteInput) {
       0xf8, 0x77, 0xbf, 0x7d, 0xe1, 0x17, 0xdc, 0xac, 0x6d};
   uint8_t output[DICE_HASH_SIZE] = {};
 
-  EXPECT_EQ(kDiceResultOk, DiceHash(/*context=*/nullptr, input, sizeof(input),
-                                    output));
+  EXPECT_EQ(kDiceResultOk,
+            DiceHash(/*context=*/nullptr, input, sizeof(input), output));
   ExpectBytesEqual(kExpected, output, sizeof(kExpected));
 }
 
@@ -154,8 +155,8 @@ TEST(DiceOpsTest, KdfRepresentativeInput) {
   uint8_t output[sizeof(kExpected)] = {};
 
   EXPECT_EQ(kDiceResultOk,
-            DiceKdf(/*context=*/nullptr, sizeof(output), ikm, sizeof(ikm),
-                    salt, sizeof(salt), kInfo, sizeof(kInfo) - 1, output));
+            DiceKdf(/*context=*/nullptr, sizeof(output), ikm, sizeof(ikm), salt,
+                    sizeof(salt), kInfo, sizeof(kInfo) - 1, output));
   ExpectBytesEqual(kExpected, output, sizeof(kExpected));
 }
 
@@ -213,11 +214,119 @@ TEST(DiceOpsTest, SetupKeyPairChangesPublicKeyForDifferentSeeds) {
   uint8_t second_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
   ExpectKeyFromSeed(second_seed, &second_key, second_public_key);
 
-  EXPECT_NE(0, memcmp(first_public_key, second_public_key,
-                     sizeof(first_public_key)));
+  EXPECT_NE(
+      0, memcmp(first_public_key, second_public_key, sizeof(first_public_key)));
 
   EVP_PKEY_free(first_key);
   EVP_PKEY_free(second_key);
+}
+
+TEST(DiceOpsTest, RawPublicKeyExtractionReportsFullMldsa65Length) {
+  uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  for (size_t i = 0; i < sizeof(seed); ++i) {
+    seed[i] = static_cast<uint8_t>(0x40 + i);
+  }
+  EVP_PKEY* key = nullptr;
+  uint8_t expected_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  ExpectKeyFromSeed(seed, &key, expected_public_key);
+
+  uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  size_t public_key_size = 0;
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetRawPublicKeyForTesting(
+                               key, public_key, &public_key_size));
+  EXPECT_EQ(static_cast<size_t>(1952), public_key_size);
+  ExpectBytesEqual(expected_public_key, public_key, public_key_size);
+
+  EVP_PKEY_free(key);
+}
+
+TEST(DiceOpsTest, GetIdFromKeyIsDeterministicForSameSeed) {
+  uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  for (size_t i = 0; i < sizeof(seed); ++i) {
+    seed[i] = static_cast<uint8_t>(0x20 + i);
+  }
+
+  EVP_PKEY* first_key = nullptr;
+  uint8_t first_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  ExpectKeyFromSeed(seed, &first_key, first_public_key);
+  EVP_PKEY* second_key = nullptr;
+  uint8_t second_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  ExpectKeyFromSeed(seed, &second_key, second_public_key);
+
+  uint8_t first_id[DICE_ID_SIZE] = {};
+  uint8_t second_id[DICE_ID_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetIdFromKeyForTesting(
+                               /*context=*/nullptr, first_key, first_id));
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetIdFromKeyForTesting(
+                               /*context=*/nullptr, second_key, second_id));
+  ExpectBytesEqual(first_id, second_id, sizeof(first_id));
+
+  EVP_PKEY_free(first_key);
+  EVP_PKEY_free(second_key);
+}
+
+TEST(DiceOpsTest, GetIdFromKeyChangesForDifferentSeeds) {
+  uint8_t first_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  uint8_t second_seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  for (size_t i = 0; i < sizeof(first_seed); ++i) {
+    first_seed[i] = static_cast<uint8_t>(i);
+    second_seed[i] = static_cast<uint8_t>(0x80 + i);
+  }
+
+  EVP_PKEY* first_key = nullptr;
+  uint8_t first_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  ExpectKeyFromSeed(first_seed, &first_key, first_public_key);
+  EVP_PKEY* second_key = nullptr;
+  uint8_t second_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  ExpectKeyFromSeed(second_seed, &second_key, second_public_key);
+
+  uint8_t first_id[DICE_ID_SIZE] = {};
+  uint8_t second_id[DICE_ID_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetIdFromKeyForTesting(
+                               /*context=*/nullptr, first_key, first_id));
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetIdFromKeyForTesting(
+                               /*context=*/nullptr, second_key, second_id));
+  EXPECT_NE(0, memcmp(first_id, second_id, sizeof(first_id)));
+
+  EVP_PKEY_free(first_key);
+  EVP_PKEY_free(second_key);
+}
+
+TEST(DiceOpsTest, GetIdFromKeyDerivesFromFullRawPublicKey) {
+  uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE] = {};
+  for (size_t i = 0; i < sizeof(seed); ++i) {
+    seed[i] = static_cast<uint8_t>(0xc0 + i);
+  }
+
+  EVP_PKEY* key = nullptr;
+  uint8_t unused_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  ExpectKeyFromSeed(seed, &key, unused_public_key);
+
+  uint8_t raw_public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {};
+  size_t raw_public_key_size = 0;
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetRawPublicKeyForTesting(
+                               key, raw_public_key, &raw_public_key_size));
+  ASSERT_EQ(static_cast<size_t>(1952), raw_public_key_size);
+
+  uint8_t id_from_key[DICE_ID_SIZE] = {};
+  uint8_t id_from_raw_public_key[DICE_ID_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk, DiceOpenSslMldsa65GetIdFromKeyForTesting(
+                               /*context=*/nullptr, key, id_from_key));
+  ASSERT_EQ(kDiceResultOk, DiceDeriveCdiCertificateId(
+                               /*context=*/nullptr, raw_public_key,
+                               raw_public_key_size, id_from_raw_public_key));
+  ExpectBytesEqual(id_from_raw_public_key, id_from_key, sizeof(id_from_key));
+
+  // P-256-era EC stripping would hash only 64 bytes. The ML-DSA-65 path must
+  // hash the whole 1952-byte raw public key.
+  uint8_t id_from_stripped_prefix[DICE_ID_SIZE] = {};
+  ASSERT_EQ(kDiceResultOk,
+            DiceDeriveCdiCertificateId(/*context=*/nullptr, raw_public_key, 64,
+                                       id_from_stripped_prefix));
+  EXPECT_NE(0,
+            memcmp(id_from_stripped_prefix, id_from_key, sizeof(id_from_key)));
+
+  EVP_PKEY_free(key);
 }
 
 TEST(DiceOpsTest, SkeletonReturnsPlatformError) {
@@ -272,8 +381,8 @@ TEST(DiceOpsFutureTest, DISABLED_ProfileName) {
 }
 
 TEST(DiceOpsFutureTest, DISABLED_LargeInputs) {
-  // Intent: large opaque descriptors should be handled via length-aware parsing,
-  // not fixed offsets.
+  // Intent: large opaque descriptors should be handled via length-aware
+  // parsing, not fixed offsets.
   static const uint8_t kLargeDescriptor[1024] = {};
   DiceInputValues input_values = DefaultInputValues();
   input_values.code_descriptor = kLargeDescriptor;

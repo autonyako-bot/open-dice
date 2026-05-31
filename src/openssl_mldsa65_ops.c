@@ -19,17 +19,20 @@
 // work lands.
 //
 #include <limits.h>
-#include <stddef.h>
-#include <stdint.h>
-
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/params.h>
 #include <openssl/sha.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "dice/dice.h"
 #include "dice/ops.h"
+
+#if DICE_PUBLIC_KEY_BUFFER_SIZE != 1952
+#error "ML-DSA-65 needs 1952 bytes to store the public key."
+#endif
 
 static void* ConstDataToOsslParamData(const uint8_t* data) {
   // OSSL_PARAM carries input octet strings as mutable void*, but EVP_KDF_derive
@@ -37,8 +40,8 @@ static void* ConstDataToOsslParamData(const uint8_t* data) {
   return (void*)(uintptr_t)data;
 }
 
-static DiceResult SetupKeyPair(
-    const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key) {
+static DiceResult SetupKeyPair(const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE],
+                               EVP_PKEY** key) {
   if (seed == NULL || key == NULL) {
     return kDiceResultInvalidInput;
   }
@@ -54,9 +57,9 @@ static DiceResult SetupKeyPair(
   }
 
   OSSL_PARAM params[] = {
-      OSSL_PARAM_construct_octet_string(
-          OSSL_PKEY_PARAM_ML_DSA_SEED, ConstDataToOsslParamData(seed),
-          DICE_PRIVATE_KEY_SEED_SIZE),
+      OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_DSA_SEED,
+                                        ConstDataToOsslParamData(seed),
+                                        DICE_PRIVATE_KEY_SEED_SIZE),
       OSSL_PARAM_construct_end(),
   };
   if (EVP_PKEY_CTX_set_params(ctx, params) != 1) {
@@ -77,10 +80,54 @@ out:
   return result;
 }
 
+static DiceResult GetRawPublicKey(
+    EVP_PKEY* key, uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE],
+    size_t* public_key_size) {
+  if (key == NULL || public_key == NULL || public_key_size == NULL) {
+    return kDiceResultInvalidInput;
+  }
+  *public_key_size = 0;
+  if (EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY, public_key,
+                                      DICE_PUBLIC_KEY_BUFFER_SIZE,
+                                      public_key_size) != 1) {
+    return kDiceResultPlatformError;
+  }
+  if (*public_key_size != DICE_PUBLIC_KEY_BUFFER_SIZE) {
+    return kDiceResultPlatformError;
+  }
+  return kDiceResultOk;
+}
+
+static DiceResult GetIdFromKey(void* context, EVP_PKEY* key,
+                               uint8_t id[DICE_ID_SIZE]) {
+  if (id == NULL) {
+    return kDiceResultInvalidInput;
+  }
+  uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE] = {0};
+  size_t public_key_size = 0;
+  DiceResult result = GetRawPublicKey(key, public_key, &public_key_size);
+  if (result != kDiceResultOk) {
+    return result;
+  }
+  return DiceDeriveCdiCertificateId(context, public_key, public_key_size, id);
+}
+
 #if defined(DICE_OPENSSL_MLDSA65_TESTING)
 DiceResult DiceOpenSslMldsa65SetupKeyPairForTesting(
     const uint8_t seed[DICE_PRIVATE_KEY_SEED_SIZE], EVP_PKEY** key) {
   return SetupKeyPair(seed, key);
+}
+
+DiceResult DiceOpenSslMldsa65GetRawPublicKeyForTesting(
+    EVP_PKEY* key, uint8_t public_key[DICE_PUBLIC_KEY_BUFFER_SIZE],
+    size_t* public_key_size) {
+  return GetRawPublicKey(key, public_key, public_key_size);
+}
+
+DiceResult DiceOpenSslMldsa65GetIdFromKeyForTesting(void* context,
+                                                    EVP_PKEY* key,
+                                                    uint8_t id[DICE_ID_SIZE]) {
+  return GetIdFromKey(context, key, id);
 }
 #endif
 
@@ -124,8 +171,8 @@ DiceResult DiceKdf(void* context, size_t length, const uint8_t* ikm,
 
   OSSL_PARAM params[] = {
       OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA512", 0),
-      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,
-                                        ConstDataToOsslParamData(ikm), ikm_size),
+      OSSL_PARAM_construct_octet_string(
+          OSSL_KDF_PARAM_KEY, ConstDataToOsslParamData(ikm), ikm_size),
       OSSL_PARAM_construct_octet_string(
           OSSL_KDF_PARAM_SALT, ConstDataToOsslParamData(salt), salt_size),
       OSSL_PARAM_construct_octet_string(
